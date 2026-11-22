@@ -54,6 +54,7 @@ rather than against parsed statements.
 - Patterns containing `*` are globs evaluated against the whole file, so they are **anchored
   at the first byte**: `EXEC(@sql);` on line 1 is reported, the same statement on line 2 is not.
 - Findings report the matched line as both their start and end line.
+- Each rule reports at most one finding per file. Two rules matching one line report one each.
 - The bundled rules are tautology- and payload-oriented. Dynamic SQL inside a stored-procedure
   body, `CREATE USER … IDENTIFIED BY '…'`, and `GRANT ALL … TO PUBLIC` are **not** detected.
 - Dialect-specific syntax (T-SQL, PL/SQL, PL/pgSQL) is not understood.

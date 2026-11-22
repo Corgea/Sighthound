@@ -141,6 +141,15 @@ fn find_git_repo_root(path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// `Path::extension`, except that a file named `.env` has extension `env`: to `Path` the
+/// whole basename is a stem.
+pub(crate) fn file_extension(path: &Path) -> Option<&str> {
+    if path.file_name().and_then(|name| name.to_str()) == Some(".env") {
+        return Some("env");
+    }
+    path.extension()?.to_str()
+}
+
 /// Check if a rule applies to a given file path based on file type constraints
 pub fn rule_applies_to_file(file_types: Option<&FileTypes>, file_path: &str) -> bool {
     // If no file types specified, rule applies to all files
@@ -173,13 +182,10 @@ pub fn rule_applies_to_file(file_types: Option<&FileTypes>, file_path: &str) -> 
 
     // Check extensions
     if let Some(extensions) = &file_types.extensions {
-        if let Some(file_extension) = Path::new(file_path).extension() {
-            if let Some(ext_str) = file_extension.to_str() {
-                let ext_with_dot = format!(".{}", ext_str);
-                if !extensions.contains(&ext_str.to_string()) && !extensions.contains(&ext_with_dot)
-                {
-                    return false;
-                }
+        if let Some(ext_str) = file_extension(Path::new(file_path)) {
+            let ext_with_dot = format!(".{}", ext_str);
+            if !extensions.contains(&ext_str.to_string()) && !extensions.contains(&ext_with_dot) {
+                return false;
             }
         } else {
             // File has no extension, but rule requires specific extensions
@@ -240,7 +246,7 @@ pub fn detect_language_from_path(file_path: &Path) -> Option<&'static str> {
     let file_name = file_path.file_name()?.to_str()?;
 
     // Handle standard extensions
-    match file_path.extension()?.to_str()? {
+    match file_extension(file_path)? {
         // Python extensions
         "py" | "pyw" | "pyi" | "pyx" => Some("python"),
 

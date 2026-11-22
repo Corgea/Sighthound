@@ -59,7 +59,7 @@ pub fn get_language_support(language_name: &str) -> Result<Box<dyn LanguageSuppo
         #[cfg(feature = "objectscript")]
         "objectscript" => Ok(Box::new(ObjectScriptLanguage::udl())),
         #[cfg(feature = "sql")]
-        "sql" => Ok(Box::new(TextLanguage { name: "sql", extension: ".sql" })),
+        "sql" => Ok(Box::new(SQLLanguage)),
         #[cfg(feature = "xml")]
         "xml" => Ok(Box::new(TextLanguage { name: "xml", extension: ".xml" })),
         #[cfg(feature = "properties")]
@@ -756,5 +756,40 @@ impl LanguageSupport for TextLanguage {
 
     fn get_arguments_node<'a>(&self, _node: &'a Node) -> Option<Node<'a>> {
         None // Not used for simple text matching
+    }
+}
+
+#[cfg(feature = "sql")]
+static SQL_TEXT: TextLanguage = TextLanguage { name: "sql", extension: ".sql" };
+
+/// SQL as its own type, as released before `TextLanguage` existed. Kept for callers that
+/// import or construct it; removing it is for a minor release.
+#[cfg(feature = "sql")]
+pub struct SQLLanguage;
+
+#[cfg(feature = "sql")]
+impl LanguageSupport for SQLLanguage {
+    fn name(&self) -> &'static str {
+        SQL_TEXT.name()
+    }
+    fn file_extension(&self) -> &'static str {
+        SQL_TEXT.file_extension()
+    }
+    fn matches_whole_file(&self) -> bool {
+        SQL_TEXT.matches_whole_file()
+    }
+    fn tree_sitter_language(&self) -> Language {
+        SQL_TEXT.tree_sitter_language()
+    }
+    fn call_node_types(&self) -> &[&'static str] {
+        SQL_TEXT.call_node_types()
+    }
+
+    fn get_function_name<'a>(&self, node: &Node, source: &'a [u8]) -> Option<&'a str> {
+        SQL_TEXT.get_function_name(node, source)
+    }
+
+    fn get_arguments_node<'a>(&self, node: &'a Node) -> Option<Node<'a>> {
+        SQL_TEXT.get_arguments_node(node)
     }
 }

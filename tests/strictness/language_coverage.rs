@@ -388,14 +388,16 @@ fn text_matched_ports_detect_unsafe_lines_and_leave_safe_clean() {
     const CONFIG: &str = "Insecure Configuration";
     // (language, fixture, expected (line, finding type) pairs)
     type Case = (&'static str, &'static str, &'static [(usize, &'static str)]);
+    // A line two rules match has a finding from each: the entity declaration and its `file://`
+    // URL, or the XML and config packs' HTTP rules on a `.config`.
     let cases: &[Case] = &[
-        ("xml", "xml/unsafe.xml", &[(2, XXE), (5, HTTP), (6, "LDAP Injection Risk")]),
+        ("xml", "xml/unsafe.xml", &[(2, XXE), (2, XXE), (5, HTTP), (6, "LDAP Injection Risk")]),
         ("xml", "xml/unsafe_remote_dtd.xml", &[(2, XXE)]),
-        ("xml", "xml/unsafe.svg", &[(2, XXE)]),
+        ("xml", "xml/unsafe.svg", &[(2, XXE), (2, XXE)]),
         ("xml", "xml/safe.xml", &[]),
         ("properties", "properties/unsafe.properties", &[(2, CONFIG), (3, CONFIG)]),
         ("properties", "properties/safe.properties", &[]),
-        ("config", "config/unsafe.config", &[(4, CONFIG), (7, HTTP)]),
+        ("config", "config/unsafe.config", &[(4, CONFIG), (7, HTTP), (7, HTTP)]),
         ("config", "config/unsafe.ini", &[(2, CONFIG)]),
         ("config", "config/unsafe.yml", &[(2, "Security Misconfiguration"), (5, HTTP)]),
         ("config", "config/safe.config", &[]),
@@ -461,6 +463,119 @@ fn text_matched_ports_are_auto_detected() {
                 "auto-detect {extra:?} should report {finding_type} in {name}, got {findings:?}"
             );
         }
+    }
+}
+
+// Two rules can report the same finding type on one line. Keeping only the first let a
+// Medium hide a Critical, so `--fail-on-severity critical` exited 0.
+#[cfg(feature = "config")]
+#[test]
+fn whole_file_dedup_keeps_each_rule_on_a_shared_line() {
+    let staging = stage_dir();
+    let content = r#"{"allow_origin": "*", "authentication": false}"#;
+    write_staged_file(staging.path(), "case.json", content);
+    let root = staging.path().to_str().unwrap();
+
+    let findings = run_cli_json(&["--output-format", "json", root]);
+    let mut severities: Vec<&str> =
+        findings.iter().filter_map(|f| f["severity"].as_str()).collect();
+    severities.sort();
+    assert_eq!(severities, ["Critical", "Medium"], "{findings:?}");
+
+    let gated = run_cli_raw(&["--output-format", "json", "--fail-on-severity", "critical", root]);
+    assert_eq!(gated.status.code(), Some(1), "the Critical finding should fail the gate");
+}
+
+// `--language-filter` takes the unified scan path, which must report what the plain one does.
+#[cfg(all(feature = "xml", feature = "properties", feature = "config", feature = "sql"))]
+#[test]
+fn language_filter_reports_the_same_whole_file_findings() {
+    for (language, fixture) in [
+        ("xml", "xml/unsafe.xml"),
+        ("xml", "xml/unsafe.svg"),
+        ("properties", "properties/unsafe.properties"),
+        ("config", "config/unsafe.config"),
+        ("config", "config/unsafe.ini"),
+        ("config", "config/unsafe.yml"),
+        ("sql", "sql/unsafe.sql"),
+    ] {
+        let staging = stage_dir();
+        let name = format!("case.{}", fixture.rsplit('.').next().unwrap());
+        let fixture = format!("tests/test_files/strictness_languages/{fixture}");
+        stage_file(staging.path(), &fixture, &name, &[]);
+        let root = staging.path().to_str().unwrap();
+
+        for mode in [None, Some(language)] {
+            let scan = |filter: &[&str]| {
+                let mut args = vec!["--output-format", "json"];
+                args.extend(filter);
+                args.push(root);
+                args.extend(mode);
+                let mut found: Vec<String> =
+                    run_cli_json(&args).iter().map(Value::to_string).collect();
+                found.sort();
+                found
+            };
+            let plain = scan(&[]);
+            assert!(!plain.is_empty(), "{fixture} ({mode:?}) should report findings");
+            assert_eq!(scan(&["--language-filter", language]), plain, "{fixture} ({mode:?})");
+        }
+    }
+}
+
+#[cfg(feature = "xml")]
+#[test]
+fn excluded_attribute_does_not_hide_another_match_of_its_rule() {
+    let staging = stage_dir();
+    let unsafe_xml = "<r>\n<site path=\"/\"/>\n<path>/etc/passwd</path>\n</r>\n";
+    write_staged_file(staging.path(), "unsafe.xml", unsafe_xml);
+    write_staged_file(staging.path(), "safe.xml", "<r>\n<site path=\"/\"/>\n</r>\n");
+
+    let findings = run_cli_json(&["--output-format", "json", staging.path().to_str().unwrap()]);
+    let found: Vec<(u64, &str)> = findings
+        .iter()
+        .map(|f| (f["line"].as_u64().unwrap(), f["snippet"].as_str().unwrap()))
+        .collect();
+    assert_eq!(found, [(3, "<path>/etc/passwd</path>")]);
+}
+
+// `Path::extension()` is None for `.env`: the whole basename is the stem.
+#[cfg(all(feature = "properties", feature = "config"))]
+#[test]
+fn dotenv_basename_is_scanned_as_config() {
+    let staging = stage_dir();
+    write_staged_file(staging.path(), ".env", "PORT=8080\nDEBUG=true\n");
+    let root = staging.path().to_str().unwrap();
+
+    let modes: [&[&str]; 4] = [
+        &[root],
+        &[root, "config"],
+        &[root, "--use-file-rules"],
+        &[root, "--language-filter", "config"],
+    ];
+    for mode in modes {
+        let args = [&["--output-format", "json"][..], mode].concat();
+        let findings = run_cli_json(&args);
+        assert_eq!(findings.len(), 1, "{mode:?}: {findings:?}");
+        assert_eq!(findings[0]["line"], 2, "{mode:?}");
+        assert_eq!(findings[0]["finding_type"], "Insecure Configuration", "{mode:?}");
+    }
+}
+
+#[cfg(feature = "sql")]
+#[test]
+fn trailing_star_glob_reports_the_line_it_is_anchored_on() {
+    let body = "EXEC(@first);\nSELECT 1;\nEXEC(@second);\n";
+    for (padding, line) in [("", 1), ("\n\n", 3)] {
+        let staging = stage_dir();
+        write_staged_file(staging.path(), "case.sql", &format!("{padding}{body}"));
+        let findings = run_cli_json(&["--output-format", "json", staging.path().to_str().unwrap()]);
+        let exec = findings
+            .iter()
+            .find(|f| f["severity"] == "High")
+            .unwrap_or_else(|| panic!("EXEC( should be reported, got {findings:?}"));
+        assert_eq!(exec["line"], line);
+        assert_eq!(exec["snippet"], "EXEC(@first);");
     }
 }
 

@@ -445,19 +445,41 @@ pub fn rule_matches_pattern_unified(rule: &UnifiedRule, text: &str) -> bool {
     })
 }
 
-/// Byte range of the earliest occurrence the rule reports in `text`: matched by one of its
-/// patterns and not vetoed by `unless`. `None` when no matching pattern resolves a span.
+/// `rule_matches_pattern_unified` for a whole-file language. An AST node is one expression,
+/// so there one vetoed pattern suppresses the rule. A file holds many, so here a veto
+/// suppresses only the occurrences that overlap it.
+pub(crate) fn whole_file_rule_matches(rule: &UnifiedRule, text: &str) -> bool {
+    rule_matches_pattern_unified(rule, text) || first_reported_match_start(rule, text).is_some()
+}
+
+/// Byte offset of the earliest occurrence the rule reports in `text`: neither vetoed by
+/// `unless` nor overlapping an occurrence that is. `None` when no matching pattern resolves one.
 ///
 /// Whole-file languages use it to put a finding on the line it was matched on.
-pub(crate) fn first_reported_match_range(
-    rule: &UnifiedRule,
-    text: &str,
-) -> Option<std::ops::Range<usize>> {
-    matching_patterns(rule, text)
-        .filter_map(|pattern| unless_scope_ranges(pattern, text))
-        .flatten()
-        .filter(|range| !is_vetoed(rule, &text[range.clone()]))
-        .min_by_key(|range| range.start)
+pub(crate) fn first_reported_match_start(rule: &UnifiedRule, text: &str) -> Option<usize> {
+    let (vetoed, mut reportable): (Vec<_>, Vec<_>) = matching_patterns(rule, text)
+        .filter_map(|pattern| Some((pattern, unless_scope_ranges(pattern, text)?)))
+        .flat_map(|(pattern, spans)| {
+            spans.into_iter().map(move |span| (match_start(pattern, text, &span), span))
+        })
+        .partition(|(_, span)| is_vetoed(rule, &text[span.clone()]));
+    reportable.sort_by_key(|(start, _)| *start);
+    reportable
+        .into_iter()
+        .find(|(_, span)| {
+            !vetoed.iter().any(|(_, veto)| span.start < veto.end && veto.start < span.end)
+        })
+        .map(|(start, _)| start)
+}
+
+/// Where the match behind `span` starts. A glob without a leading `*` is anchored to the
+/// start of `text`; `tightest_segment_span` drops that anchor to keep `unless` narrow.
+fn match_start(pattern: &str, text: &str, span: &std::ops::Range<usize>) -> usize {
+    let is_glob = !pattern.starts_with("regex:") && !pattern.contains('\\');
+    match pattern.split_once('*') {
+        Some((prefix, _)) if is_glob && !prefix.is_empty() && text.starts_with(prefix) => 0,
+        _ => span.start,
+    }
 }
 
 fn is_vetoed(rule: &UnifiedRule, scope: &str) -> bool {
@@ -661,5 +683,36 @@ mod embedded_rules_tests {
             backend.count_rules() > frontend.count_rules(),
             "non-frontend code_type must load additional backend JS rules"
         );
+    }
+}
+
+#[cfg(test)]
+mod whole_file_match_tests {
+    use super::*;
+
+    #[test]
+    fn veto_suppresses_only_overlapping_whole_file_matches() {
+        // Two overlapping patterns: the tag, and the URL inside it.
+        let rules: Rules = ron::from_str(
+            r##"(rules: [(
+                mode: "search",
+                patterns: Some(["regex:<a [^>]*>", "http://"]),
+                unless: Some(["safe"]),
+            )])"##,
+        )
+        .expect("rule should parse");
+        let rule = &rules.rules[0];
+        let overlapping = "<a safe href=\"http://x\">";
+        let independent = format!("{overlapping}\nhttp://y");
+
+        assert!(!whole_file_rule_matches(rule, overlapping));
+        assert!(whole_file_rule_matches(rule, &independent));
+        assert_eq!(
+            first_reported_match_start(rule, &independent),
+            Some(overlapping.len() + 1),
+            "the line reported is the independent match's"
+        );
+        // An AST node is one expression, where a vetoed pattern still suppresses the rule.
+        assert!(!rule_matches_pattern_unified(rule, overlapping));
     }
 }

@@ -209,6 +209,20 @@ mod language_support_tests {
         assert_eq!(support.call_node_types(), ["program"]);
     }
 
+    // 0.1.3 exported this type; callers import and construct it.
+    #[cfg(feature = "sql")]
+    #[test]
+    fn sql_language_type_stays_constructible() {
+        use sighthound::language::{LanguageSupport, SQLLanguage};
+
+        let direct = SQLLanguage;
+        let registered = get_language_support("sql").expect("sql language support available");
+        assert_eq!(direct.name(), registered.name());
+        assert_eq!(direct.file_extension(), registered.file_extension());
+        assert_eq!(direct.call_node_types(), registered.call_node_types());
+        assert!(direct.matches_whole_file());
+    }
+
     #[cfg(feature = "sql")]
     #[test]
     fn sql_extensions_detect_as_sql() {
