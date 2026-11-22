@@ -539,6 +539,20 @@ fn excluded_attribute_does_not_hide_another_match_of_its_rule() {
     assert_eq!(found, [(3, "<path>/etc/passwd</path>")]);
 }
 
+// An all-language unified scan has no language of its own (`""`), so the prefilter must
+// still let an SVG through to the XML rules.
+#[cfg(feature = "xml")]
+#[test]
+fn all_language_unified_scan_reaches_svg() {
+    let staging = stage_dir();
+    let fixture = "tests/test_files/strictness_languages/xml/unsafe.svg";
+    stage_file(staging.path(), fixture, "case.svg", &[]);
+    let rules = Rules::load_embedded_rules("xml", None).expect("failed to load xml rules");
+
+    let findings = scan_language_unified_with_rules(staging.path(), "", rules);
+    assert!(findings.iter().any(|f| f.finding_type.contains("XXE")), "{findings:?}");
+}
+
 // `Path::extension()` is None for `.env`: the whole basename is the stem.
 #[cfg(all(feature = "properties", feature = "config"))]
 #[test]
