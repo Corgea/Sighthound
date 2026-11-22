@@ -28,6 +28,38 @@ static RULES_HTML: Dir = include_dir!("$CARGO_MANIFEST_DIR/rules/html");
 static RULES_PHP: Dir = include_dir!("$CARGO_MANIFEST_DIR/rules/php");
 static RULES_OBJECTSCRIPT: Dir = include_dir!("$CARGO_MANIFEST_DIR/rules/objectscript");
 static RULES_SQL: Dir = include_dir!("$CARGO_MANIFEST_DIR/rules/sql");
+static RULES_XML: Dir = include_dir!("$CARGO_MANIFEST_DIR/rules/xml");
+static RULES_PROPERTIES: Dir = include_dir!("$CARGO_MANIFEST_DIR/rules/properties");
+static RULES_CONFIG: Dir = include_dir!("$CARGO_MANIFEST_DIR/rules/config");
+
+/// Embedded rule pack per language: the languages it serves, the pack, and its label for
+/// errors. `load_embedded_rules` adds the JavaScript backend pack on top.
+static EMBEDDED_PACKS: &[(&[&str], &Dir<'static>, &str)] = &[
+    (&["python"], &RULES_PYTHON, "Python"),
+    (&["javascript", "tsx", "typescript"], &RULES_JAVASCRIPT, "JavaScript"),
+    (&["java"], &RULES_JAVA, "Java"),
+    (&["csharp"], &RULES_CSHARP, "C#"),
+    (&["go"], &RULES_GO, "Go"),
+    (&["ruby"], &RULES_RUBY, "Ruby"),
+    (&["html", "django"], &RULES_HTML, "HTML"),
+    (&["php"], &RULES_PHP, "PHP"),
+    (&["objectscript"], &RULES_OBJECTSCRIPT, "ObjectScript"),
+    (&["sql"], &RULES_SQL, "SQL"),
+    (&["xml"], &RULES_XML, "XML"),
+    (&["properties"], &RULES_PROPERTIES, "properties"),
+    (&["config"], &RULES_CONFIG, "config"),
+];
+
+/// Rule packs a language loads beyond its own: packs whose rules also list some of its
+/// extensions (properties rules cover `.cfg`, `.ini`, `.env`, ...; XML rules cover
+/// `.config`). Each rule's `file_types` still decides which files it scans. Shared by the
+/// embedded and file-rule loaders.
+pub fn shared_rule_packs(language: &str) -> &'static [&'static str] {
+    match language {
+        "config" => &["properties", "xml"],
+        _ => &[],
+    }
+}
 
 // Structure for centralized exclusion patterns
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -134,37 +166,29 @@ impl Rules {
 
     /// Load embedded rules for a specific language
     pub fn load_embedded_rules(language: &str, code_type: Option<&str>) -> Result<Self> {
-        let mut all_rules = Vec::new();
+        let pack = |name: &str| {
+            EMBEDDED_PACKS
+                .iter()
+                .find(|(languages, ..)| languages.contains(&name))
+                .map(|(_, pack, label)| (*pack, *label))
+        };
+        let Some((own_pack, own_label)) = pack(language) else {
+            return Err(anyhow::anyhow!("No embedded rules available for language: {}", language));
+        };
+        let mut all_rules = Self::parse_embedded_dir(own_pack, own_label)?;
+        for (shared_pack, shared_label) in
+            shared_rule_packs(language).iter().filter_map(|s| pack(s))
+        {
+            all_rules.extend(Self::parse_embedded_dir(shared_pack, shared_label)?);
+        }
 
-        match language {
-            "python" => all_rules.extend(Self::parse_embedded_dir(&RULES_PYTHON, "Python")?),
-            "javascript" | "tsx" | "typescript" => {
-                all_rules.extend(Self::parse_embedded_dir(&RULES_JAVASCRIPT, "JavaScript")?);
-                // Legacy backend JS rules load only when explicitly non-frontend,
-                // matching the file-rules auto-detect path the benchmark measured.
-                if code_type.is_some_and(|ct| ct != "frontend") {
-                    all_rules.extend(Self::parse_embedded_dir(
-                        &RULES_BACKEND_JAVASCRIPT,
-                        "JavaScript backend",
-                    )?);
-                }
-            }
-            "java" => all_rules.extend(Self::parse_embedded_dir(&RULES_JAVA, "Java")?),
-            "csharp" => all_rules.extend(Self::parse_embedded_dir(&RULES_CSHARP, "C#")?),
-            "go" => all_rules.extend(Self::parse_embedded_dir(&RULES_GO, "Go")?),
-            "ruby" => all_rules.extend(Self::parse_embedded_dir(&RULES_RUBY, "Ruby")?),
-            "html" | "django" => all_rules.extend(Self::parse_embedded_dir(&RULES_HTML, "HTML")?),
-            "php" => all_rules.extend(Self::parse_embedded_dir(&RULES_PHP, "PHP")?),
-            "objectscript" => {
-                all_rules.extend(Self::parse_embedded_dir(&RULES_OBJECTSCRIPT, "ObjectScript")?)
-            }
-            "sql" => all_rules.extend(Self::parse_embedded_dir(&RULES_SQL, "SQL")?),
-            _ => {
-                return Err(anyhow::anyhow!(
-                    "No embedded rules available for language: {}",
-                    language
-                ));
-            }
+        // Legacy backend JS rules load only when explicitly non-frontend,
+        // matching the file-rules auto-detect path the benchmark measured.
+        if matches!(language, "javascript" | "tsx" | "typescript")
+            && code_type.is_some_and(|ct| ct != "frontend")
+        {
+            all_rules
+                .extend(Self::parse_embedded_dir(&RULES_BACKEND_JAVASCRIPT, "JavaScript backend")?);
         }
 
         if all_rules.is_empty() {
@@ -400,22 +424,71 @@ pub fn match_any_pattern(patterns: &[String], text: &str) -> bool {
 /// matching pattern covers, never against the whole line. Scoping matters —
 /// `el.addEventListener('x', h); div.innerHTML = userInput;` must still report the
 /// innerHTML sink even though `addEventListener` is an `unless` entry of that rule.
+/// Within one pattern a veto is per occurrence: an allowlisted `http://localhost` early in
+/// a file must not hide a plain `http://` URL later in it.
 pub fn rule_matches_pattern_unified(rule: &UnifiedRule, text: &str) -> bool {
     let mut matched = matching_patterns(rule, text).peekable();
     if matched.peek().is_none() {
         return false;
     }
 
-    let Some(unless) = rule.unless.as_ref() else {
+    if rule.unless.is_none() {
         return true;
-    };
+    }
 
-    // Every pattern that matched gets its span checked: a rule's patterns overlap, and a
+    // Every pattern that matched gets its spans checked: a rule's patterns overlap, and a
     // sanitizer sitting outside the narrowest match still belongs to the same expression.
-    !matched.any(|pattern| {
-        let scope = unless_scope_range(pattern, text).map_or(text, |range| &text[range]);
-        match_any_pattern(unless, scope)
+    // A pattern is vetoed only when every one of its occurrences is.
+    !matched.any(|pattern| match unless_scope_ranges(pattern, text) {
+        Some(ranges) => ranges.into_iter().all(|range| is_vetoed(rule, &text[range])),
+        None => is_vetoed(rule, text),
     })
+}
+
+/// `rule_matches_pattern_unified` for a whole-file language. An AST node is one expression,
+/// so there one vetoed pattern suppresses the rule. A file holds many, so here a veto
+/// suppresses only the occurrences that overlap it.
+pub(crate) fn whole_file_rule_matches(rule: &UnifiedRule, text: &str) -> bool {
+    if first_reported_match_start(rule, text).is_some() {
+        return true;
+    }
+    // Nothing reportable: a match still counts only if no pattern's span could be recovered.
+    rule_matches_pattern_unified(rule, text)
+        && matching_patterns(rule, text).all(|pattern| unless_scope_ranges(pattern, text).is_none())
+}
+
+/// Byte offset of the earliest occurrence the rule reports in `text`: neither vetoed by
+/// `unless` nor overlapping an occurrence that is. `None` when no matching pattern resolves one.
+///
+/// Whole-file languages use it to put a finding on the line it was matched on.
+pub(crate) fn first_reported_match_start(rule: &UnifiedRule, text: &str) -> Option<usize> {
+    let (vetoed, mut reportable): (Vec<_>, Vec<_>) = matching_patterns(rule, text)
+        .filter_map(|pattern| Some((pattern, unless_scope_ranges(pattern, text)?)))
+        .flat_map(|(pattern, spans)| {
+            spans.into_iter().map(move |span| (match_start(pattern, text, &span), span))
+        })
+        .partition(|(_, span)| is_vetoed(rule, &text[span.clone()]));
+    reportable.sort_by_key(|(start, _)| *start);
+    reportable
+        .into_iter()
+        .find(|(_, span)| {
+            !vetoed.iter().any(|(_, veto)| span.start < veto.end && veto.start < span.end)
+        })
+        .map(|(start, _)| start)
+}
+
+/// Where the match behind `span` starts. A glob without a leading `*` is anchored to the
+/// start of `text`; `tightest_segment_span` drops that anchor to keep `unless` narrow.
+fn match_start(pattern: &str, text: &str, span: &std::ops::Range<usize>) -> usize {
+    let is_glob = !pattern.starts_with("regex:") && !pattern.contains('\\');
+    match pattern.split_once('*') {
+        Some((prefix, _)) if is_glob && !prefix.is_empty() && text.starts_with(prefix) => 0,
+        _ => span.start,
+    }
+}
+
+fn is_vetoed(rule: &UnifiedRule, scope: &str) -> bool {
+    rule.unless.as_ref().is_some_and(|unless| match_any_pattern(unless, scope))
 }
 
 /// The rule's patterns that match `text`: `pattern` before `patterns`, in file order.
@@ -430,7 +503,8 @@ fn matching_patterns<'a>(
         .filter(move |pattern| match_pattern(pattern, text))
 }
 
-/// Byte span of `pattern`'s match inside `text`, used *only* to scope `unless`.
+/// Byte spans of `pattern`'s matches inside `text`, used to scope `unless`: every
+/// occurrence for regex and substring patterns, the tightest span for globs.
 ///
 /// `None` means "no span recoverable for this pattern form"; the caller then widens the
 /// scope to the whole `text`, which is how `unless` behaved before match scoping.
@@ -438,24 +512,28 @@ fn matching_patterns<'a>(
 /// Deliberately separate from `pattern_match_range` below: that one feeds markup line
 /// attribution and must keep mirroring `matches_unified_pattern`'s "no range for glob"
 /// behaviour, or findings move lines.
-fn unless_scope_range(pattern: &str, text: &str) -> Option<std::ops::Range<usize>> {
-    if pattern == text {
-        return Some(0..text.len());
-    }
-    if let Some(stripped) = pattern.strip_prefix("regex:") {
-        return Regex::new(stripped).ok()?.find(text).map(|m| m.range());
-    }
-    if pattern.contains("\\\\") || pattern.contains("\\.") {
-        return Regex::new(pattern).ok()?.find(text).map(|m| m.range());
-    }
-    if pattern.contains('\\') {
+fn unless_scope_ranges(pattern: &str, text: &str) -> Option<Vec<std::ops::Range<usize>>> {
+    let regex_ranges = |regex: &str| -> Option<Vec<std::ops::Range<usize>>> {
+        Some(Regex::new(regex).ok()?.find_iter(text).map(|m| m.range()).collect())
+    };
+    let ranges = if pattern == text {
+        std::iter::once(0..text.len()).collect()
+    } else if let Some(stripped) = pattern.strip_prefix("regex:") {
+        regex_ranges(stripped)?
+    } else if pattern.contains("\\\\") || pattern.contains("\\.") {
+        regex_ranges(pattern)?
+    } else if pattern.contains('\\') {
         // Escaped taint form: matched by string surgery, no span to recover.
         return None;
-    }
-    tightest_segment_span(pattern, text)
+    } else if pattern.contains('*') {
+        vec![tightest_segment_span(pattern, text)?]
+    } else {
+        text.match_indices(pattern).map(|(start, found)| start..start + found.len()).collect()
+    };
+    (!ranges.is_empty()).then_some(ranges)
 }
 
-/// Tightest in-order span of a glob/substring pattern's literal segments.
+/// Tightest in-order span of a glob pattern's literal segments.
 ///
 /// Anchored right-to-left: the last segment is taken at its *last* occurrence and each
 /// earlier segment at its last occurrence before the one that follows it. Leftmost-first
@@ -610,5 +688,53 @@ mod embedded_rules_tests {
             backend.count_rules() > frontend.count_rules(),
             "non-frontend code_type must load additional backend JS rules"
         );
+    }
+}
+
+#[cfg(test)]
+mod whole_file_match_tests {
+    use super::*;
+
+    #[test]
+    fn veto_suppresses_only_overlapping_whole_file_matches() {
+        // Two overlapping patterns: the tag, and the URL inside it.
+        let rules: Rules = ron::from_str(
+            r##"(rules: [(
+                mode: "search",
+                patterns: Some(["regex:<a [^>]*>", "http://"]),
+                unless: Some(["safe"]),
+            )])"##,
+        )
+        .expect("rule should parse");
+        let rule = &rules.rules[0];
+        let overlapping = "<a safe href=\"http://x\">";
+        let independent = format!("{overlapping}\nhttp://y");
+
+        assert!(!whole_file_rule_matches(rule, overlapping));
+        assert!(whole_file_rule_matches(rule, &independent));
+        assert_eq!(
+            first_reported_match_start(rule, &independent),
+            Some(overlapping.len() + 1),
+            "the line reported is the independent match's"
+        );
+        // An AST node is one expression, where a vetoed pattern still suppresses the rule.
+        assert!(!rule_matches_pattern_unified(rule, overlapping));
+    }
+
+    // Each pattern has an unvetoed occurrence, but each of those overlaps a vetoed one.
+    #[test]
+    fn rule_with_no_reportable_occurrence_does_not_match() {
+        let rules: Rules = ron::from_str(
+            r##"(rules: [(
+                mode: "search",
+                patterns: Some(["regex:<a [^>]*>", "regex:http://[^ ]+"]),
+                unless: Some(["safe"]),
+            )])"##,
+        )
+        .expect("rule should parse");
+        let text = "<a safe href=http://x >\n<a href=http://q>safe";
+
+        assert_eq!(first_reported_match_start(&rules.rules[0], text), None);
+        assert!(!whole_file_rule_matches(&rules.rules[0], text));
     }
 }

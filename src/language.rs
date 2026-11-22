@@ -25,6 +25,11 @@ pub trait LanguageSupport: Send + Sync {
     fn search_semantics(&self) -> SearchSemantics {
         SearchSemantics::Ast
     }
+    /// Whether rules match the whole file as text, with no grammar of the language's own.
+    /// Such a finding carries the whole file as its node, so it is clamped to its matched line.
+    fn matches_whole_file(&self) -> bool {
+        false
+    }
 }
 
 pub fn get_language_support(language_name: &str) -> Result<Box<dyn LanguageSupport>> {
@@ -55,6 +60,12 @@ pub fn get_language_support(language_name: &str) -> Result<Box<dyn LanguageSuppo
         "objectscript" => Ok(Box::new(ObjectScriptLanguage::udl())),
         #[cfg(feature = "sql")]
         "sql" => Ok(Box::new(SQLLanguage)),
+        #[cfg(feature = "xml")]
+        "xml" => Ok(Box::new(TextLanguage { name: "xml", extension: ".xml" })),
+        #[cfg(feature = "properties")]
+        "properties" => Ok(Box::new(TextLanguage { name: "properties", extension: ".properties" })),
+        #[cfg(feature = "config")]
+        "config" => Ok(Box::new(TextLanguage { name: "config", extension: ".config" })),
         _ => {
             let mut supported = Vec::new();
             #[cfg(feature = "python")]
@@ -83,6 +94,12 @@ pub fn get_language_support(language_name: &str) -> Result<Box<dyn LanguageSuppo
             supported.push("objectscript");
             #[cfg(feature = "sql")]
             supported.push("sql");
+            #[cfg(feature = "xml")]
+            supported.push("xml");
+            #[cfg(feature = "properties")]
+            supported.push("properties");
+            #[cfg(feature = "config")]
+            supported.push("config");
 
             anyhow::bail!(
                 "Unsupported language: {}. Supported languages: {}",
@@ -704,20 +721,26 @@ impl LanguageSupport for DjangoTemplateLanguage {
     }
 }
 
-// SQL Implementation — text-based matching; the JS grammar is a no-op host.
+// SQL, XML, properties and config — text-based matching; the JS grammar is a no-op host.
 // `call_node_types()` names the parse-tree root, so `traverse_calls_only` yields
 // exactly one node per file and `get_function_name` hands rules the whole file
 // as the text to match against.
-#[cfg(feature = "sql")]
-pub struct SQLLanguage;
+#[cfg(any(feature = "sql", feature = "xml", feature = "properties", feature = "config"))]
+pub struct TextLanguage {
+    name: &'static str,
+    extension: &'static str,
+}
 
-#[cfg(feature = "sql")]
-impl LanguageSupport for SQLLanguage {
+#[cfg(any(feature = "sql", feature = "xml", feature = "properties", feature = "config"))]
+impl LanguageSupport for TextLanguage {
     fn name(&self) -> &'static str {
-        "sql"
+        self.name
     }
     fn file_extension(&self) -> &'static str {
-        ".sql"
+        self.extension
+    }
+    fn matches_whole_file(&self) -> bool {
+        true
     }
     fn tree_sitter_language(&self) -> Language {
         tree_sitter_javascript::LANGUAGE.into()
@@ -733,5 +756,40 @@ impl LanguageSupport for SQLLanguage {
 
     fn get_arguments_node<'a>(&self, _node: &'a Node) -> Option<Node<'a>> {
         None // Not used for simple text matching
+    }
+}
+
+#[cfg(feature = "sql")]
+static SQL_TEXT: TextLanguage = TextLanguage { name: "sql", extension: ".sql" };
+
+/// SQL as its own type, as released before `TextLanguage` existed. Kept for callers that
+/// import or construct it; removing it is for a minor release.
+#[cfg(feature = "sql")]
+pub struct SQLLanguage;
+
+#[cfg(feature = "sql")]
+impl LanguageSupport for SQLLanguage {
+    fn name(&self) -> &'static str {
+        SQL_TEXT.name()
+    }
+    fn file_extension(&self) -> &'static str {
+        SQL_TEXT.file_extension()
+    }
+    fn matches_whole_file(&self) -> bool {
+        SQL_TEXT.matches_whole_file()
+    }
+    fn tree_sitter_language(&self) -> Language {
+        SQL_TEXT.tree_sitter_language()
+    }
+    fn call_node_types(&self) -> &[&'static str] {
+        SQL_TEXT.call_node_types()
+    }
+
+    fn get_function_name<'a>(&self, node: &Node, source: &'a [u8]) -> Option<&'a str> {
+        SQL_TEXT.get_function_name(node, source)
+    }
+
+    fn get_arguments_node<'a>(&self, node: &'a Node) -> Option<Node<'a>> {
+        SQL_TEXT.get_arguments_node(node)
     }
 }
