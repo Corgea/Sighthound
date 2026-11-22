@@ -449,7 +449,12 @@ pub fn rule_matches_pattern_unified(rule: &UnifiedRule, text: &str) -> bool {
 /// so there one vetoed pattern suppresses the rule. A file holds many, so here a veto
 /// suppresses only the occurrences that overlap it.
 pub(crate) fn whole_file_rule_matches(rule: &UnifiedRule, text: &str) -> bool {
-    rule_matches_pattern_unified(rule, text) || first_reported_match_start(rule, text).is_some()
+    if first_reported_match_start(rule, text).is_some() {
+        return true;
+    }
+    // Nothing reportable: a match still counts only if no pattern's span could be recovered.
+    rule_matches_pattern_unified(rule, text)
+        && matching_patterns(rule, text).all(|pattern| unless_scope_ranges(pattern, text).is_none())
 }
 
 /// Byte offset of the earliest occurrence the rule reports in `text`: neither vetoed by
@@ -714,5 +719,22 @@ mod whole_file_match_tests {
         );
         // An AST node is one expression, where a vetoed pattern still suppresses the rule.
         assert!(!rule_matches_pattern_unified(rule, overlapping));
+    }
+
+    // Each pattern has an unvetoed occurrence, but each of those overlaps a vetoed one.
+    #[test]
+    fn rule_with_no_reportable_occurrence_does_not_match() {
+        let rules: Rules = ron::from_str(
+            r##"(rules: [(
+                mode: "search",
+                patterns: Some(["regex:<a [^>]*>", "regex:http://[^ ]+"]),
+                unless: Some(["safe"]),
+            )])"##,
+        )
+        .expect("rule should parse");
+        let text = "<a safe href=http://x >\n<a href=http://q>safe";
+
+        assert_eq!(first_reported_match_start(&rules.rules[0], text), None);
+        assert!(!whole_file_rule_matches(&rules.rules[0], text));
     }
 }
