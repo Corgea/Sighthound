@@ -13,6 +13,7 @@ fn make_rule(pattern: &str, finding_type: &str) -> UnifiedRule {
         mode: "search".to_string(),
         pattern: Some(pattern.to_string()),
         patterns: None,
+        unless: None,
         sources: None,
         sinks: None,
         propagators: None,
@@ -165,10 +166,12 @@ mod directory_loading_tests {
 
         let result = Rules::load_from_path(file_path.to_str().unwrap());
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("Unsupported file format. Only .ron files are supported"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Unsupported file format. Only .ron files are supported")
+        );
     }
 
     #[test]

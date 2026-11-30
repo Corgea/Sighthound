@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+use sighthound::VulnerabilityScanner;
 use sighthound::parser::LanguageParser;
 use sighthound::rules::Rules;
-use sighthound::VulnerabilityScanner;
 use tree_sitter::{Node, Point, Range};
 
 const URL_SOURCE_LINE: usize = 5;

@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use include_dir::{include_dir, Dir};
+use include_dir::{Dir, include_dir};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -35,6 +35,7 @@ static RULES_RUBY: Dir = include_dir!("$CARGO_MANIFEST_DIR/rules/ruby");
 static RULES_HTML: Dir = include_dir!("$CARGO_MANIFEST_DIR/rules/html");
 static RULES_PHP: Dir = include_dir!("$CARGO_MANIFEST_DIR/rules/php");
 static RULES_OBJECTSCRIPT: Dir = include_dir!("$CARGO_MANIFEST_DIR/rules/objectscript");
+static RULES_SQL: Dir = include_dir!("$CARGO_MANIFEST_DIR/rules/sql");
 
 // Structure for centralized exclusion patterns
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -174,6 +175,7 @@ impl Rules {
             "objectscript" => {
                 all_rules.extend(Self::parse_embedded_dir(&RULES_OBJECTSCRIPT, "ObjectScript")?)
             }
+            "sql" => all_rules.extend(Self::parse_embedded_dir(&RULES_SQL, "SQL")?),
             _ => {
                 return Err(anyhow::anyhow!(
                     "No embedded rules available for language: {}",
@@ -433,31 +435,137 @@ pub fn match_any_pattern(patterns: &[String], text: &str) -> bool {
     CommonUtils::matches_any_pattern(patterns, text)
 }
 
+/// True when the rule matches `text` and no `unless` entry vetoes the match.
+///
+/// A veto is *match-scoped*: each `unless` entry is tested against the byte span the
+/// matching pattern covers, never against the whole line. Scoping matters —
+/// `el.addEventListener('x', h); div.innerHTML = userInput;` must still report the
+/// innerHTML sink even though `addEventListener` is an `unless` entry of that rule.
 pub fn rule_matches_pattern_unified(rule: &UnifiedRule, text: &str) -> bool {
-    if let Some(pattern) = &rule.pattern {
-        if match_pattern(pattern, text) {
-            return true;
-        }
+    let mut matched = matching_patterns(rule, text).peekable();
+    if matched.peek().is_none() {
+        return false;
     }
 
-    if let Some(patterns) = &rule.patterns {
-        for pattern in patterns {
-            if match_pattern(pattern, text) {
-                return true;
-            }
-        }
+    let Some(unless) = rule.unless.as_ref() else {
+        return true;
+    };
+
+    // Every pattern that matched gets its span checked: a rule's patterns overlap, and a
+    // sanitizer sitting outside the narrowest match still belongs to the same expression.
+    !matched.any(|pattern| {
+        let scope = unless_scope_range(pattern, text).map_or(text, |range| &text[range]);
+        match_any_pattern(unless, scope)
+    })
+}
+
+/// The rule's patterns that match `text`: `pattern` before `patterns`, in file order.
+fn matching_patterns<'a>(
+    rule: &'a UnifiedRule,
+    text: &'a str,
+) -> impl Iterator<Item = &'a str> + 'a {
+    rule.pattern
+        .as_deref()
+        .into_iter()
+        .chain(rule.patterns.as_deref().unwrap_or_default().iter().map(String::as_str))
+        .filter(move |pattern| match_pattern(pattern, text))
+}
+
+/// Byte span of `pattern`'s match inside `text`, used *only* to scope `unless`.
+///
+/// `None` means "no span recoverable for this pattern form"; the caller then widens the
+/// scope to the whole `text`, which is how `unless` behaved before match scoping.
+///
+/// Deliberately separate from `pattern_match_range` below: that one feeds markup line
+/// attribution and must keep mirroring `matches_unified_pattern`'s "no range for glob"
+/// behaviour, or findings move lines.
+fn unless_scope_range(pattern: &str, text: &str) -> Option<std::ops::Range<usize>> {
+    if pattern == text {
+        return Some(0..text.len());
+    }
+    if let Some(stripped) = pattern.strip_prefix("regex:") {
+        return Regex::new(stripped).ok()?.find(text).map(|m| m.range());
+    }
+    if pattern.contains("\\\\") || pattern.contains("\\.") {
+        return Regex::new(pattern).ok()?.find(text).map(|m| m.range());
+    }
+    if pattern.contains('\\') {
+        // Escaped taint form: matched by string surgery, no span to recover.
+        return None;
+    }
+    tightest_segment_span(pattern, text)
+}
+
+/// Tightest in-order span of a glob/substring pattern's literal segments.
+///
+/// Anchored right-to-left: the last segment is taken at its *last* occurrence and each
+/// earlier segment at its last occurrence before the one that follows it. Leftmost-first
+/// would stretch the span across unrelated code — for `document.write(*user*` against
+/// `document.write("safe"); document.write(userInput);` it would swallow the quoted first
+/// call and let the `document\.write\(['\"]` exclusion veto the real finding.
+fn tightest_segment_span(pattern: &str, text: &str) -> Option<std::ops::Range<usize>> {
+    let mut end = text.len();
+    let mut span_end = None;
+    let mut start = None;
+
+    for segment in pattern.split('*').filter(|segment| !segment.is_empty()).rev() {
+        let found = text[..end].rfind(segment)?;
+        span_end.get_or_insert(found + segment.len());
+        start = Some(found);
+        end = found;
     }
 
-    false
+    Some(start?..span_end?)
+}
+
+/// Byte range of the first match of `pattern` inside `text`, when the pattern form can
+/// express one.
+///
+/// Mirrors `CommonUtils::matches_unified_pattern` (src/common.rs) branch for branch, in
+/// its exact order. If match and range dispatch disagree, a finding lands on the wrong
+/// line.
+fn pattern_match_range(pattern: &str, text: &str) -> Option<std::ops::Range<usize>> {
+    if pattern == text {
+        return Some(0..text.len());
+    }
+    if let Some(stripped) = pattern.strip_prefix("regex:") {
+        return Regex::new(stripped).ok()?.find(text).map(|m| m.range());
+    }
+    if pattern.contains("\\\\") || pattern.contains("\\.") {
+        return Regex::new(pattern).ok()?.find(text).map(|m| m.range());
+    }
+    if pattern.contains('\\') || pattern.contains('*') {
+        // Escaped and glob forms are not range-resolvable; the caller falls back to
+        // today's line attribution when no pattern resolves.
+        return None;
+    }
+    text.find(pattern).map(|start| start..start + pattern.len())
+}
+
+/// Byte range of the first of the rule's patterns that resolves one against `text`.
+///
+/// Because `find_map` skips `None`, a `None` from the escaped/glob branch is
+/// indistinguishable from "this pattern did not match" — iteration simply continues.
+/// The caller therefore falls back to heuristic line attribution only when *every*
+/// pattern returns `None`.
+pub(crate) fn first_positive_match_range(
+    rule: &UnifiedRule,
+    text: &str,
+) -> Option<std::ops::Range<usize>> {
+    // Same pattern order as rule_matches_pattern_unified: `pattern` then `patterns`,
+    // returning the first pattern that resolves a range.
+    rule.pattern.as_deref().and_then(|pattern| pattern_match_range(pattern, text)).or_else(|| {
+        rule.patterns.as_ref()?.iter().find_map(|pattern| pattern_match_range(pattern, text))
+    })
 }
 
 pub fn validate_unified_rule_patterns(rule: &UnifiedRule) -> Result<(), String> {
     if rule.is_search_rule() {
-        if let Some(pattern) = &rule.pattern {
-            if let Some(regex_pattern) = pattern.strip_prefix("regex:") {
-                Regex::new(regex_pattern)
-                    .map_err(|e| format!("Invalid regex pattern '{}': {}", regex_pattern, e))?;
-            }
+        if let Some(pattern) = &rule.pattern
+            && let Some(regex_pattern) = pattern.strip_prefix("regex:")
+        {
+            Regex::new(regex_pattern)
+                .map_err(|e| format!("Invalid regex pattern '{}': {}", regex_pattern, e))?;
         }
 
         if let Some(patterns) = &rule.patterns {

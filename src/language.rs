@@ -3,6 +3,18 @@ use anyhow::Result;
 use std::path::Path;
 use tree_sitter::{Language, Node};
 
+/// How search-mode rules are matched against the parse tree.
+///
+/// `Ast` is the default every language inherits: the prefilter and the final match both
+/// run against the resolved "function" name. `Markup` matches against the full text of
+/// the candidate node instead, which is what lets a pattern span two attributes or sit
+/// inside a `<script>` body — neither of which a name is able to express.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchSemantics {
+    Ast,
+    Markup,
+}
+
 pub trait LanguageSupport: Send + Sync {
     fn name(&self) -> &'static str;
     fn file_extension(&self) -> &'static str;
@@ -10,6 +22,9 @@ pub trait LanguageSupport: Send + Sync {
     fn call_node_types(&self) -> &[&'static str];
     fn get_function_name<'a>(&self, node: &Node, source: &'a [u8]) -> Option<&'a str>;
     fn get_arguments_node<'a>(&self, node: &'a Node) -> Option<Node<'a>>;
+    fn search_semantics(&self) -> SearchSemantics {
+        SearchSemantics::Ast
+    }
 }
 
 pub fn get_language_support(language_name: &str) -> Result<Box<dyn LanguageSupport>> {
@@ -38,6 +53,8 @@ pub fn get_language_support(language_name: &str) -> Result<Box<dyn LanguageSuppo
         "php" => Ok(Box::new(PHPLanguage)),
         #[cfg(feature = "objectscript")]
         "objectscript" => Ok(Box::new(ObjectScriptLanguage::udl())),
+        #[cfg(feature = "sql")]
+        "sql" => Ok(Box::new(SQLLanguage)),
         _ => {
             let mut supported = Vec::new();
             #[cfg(feature = "python")]
@@ -64,6 +81,8 @@ pub fn get_language_support(language_name: &str) -> Result<Box<dyn LanguageSuppo
             supported.push("php");
             #[cfg(feature = "objectscript")]
             supported.push("objectscript");
+            #[cfg(feature = "sql")]
+            supported.push("sql");
 
             anyhow::bail!(
                 "Unsupported language: {}. Supported languages: {}",
@@ -93,10 +112,31 @@ pub fn get_language_support_for_path(
     get_language_support(language_name)
 }
 
+/// Match Django/Jinja filter text so search rules can key off `|safe` even
+/// when auto-detect classifies the file as `html` (`.html` → html, not django).
+#[cfg(any(feature = "html", feature = "django"))]
+fn django_template_name_from_text(text: &str) -> Option<&str> {
+    if text.contains("|safe") {
+        Some("|safe")
+    } else if text.contains("|mark_safe") {
+        Some("|mark_safe")
+    } else if text.contains("{% autoescape off %}") {
+        Some("{% autoescape off %}")
+    } else if text.contains("{{") && text.contains("}}") {
+        Some("{{")
+    } else if text.contains("{% include") {
+        Some("{% include")
+    } else if text.contains("{{") || text.contains("{%") {
+        Some("django_template")
+    } else {
+        None
+    }
+}
+
 fn direct_named_child_of_kind<'a>(node: &Node<'a>, kind: &str) -> Option<Node<'a>> {
     let mut cursor = node.walk();
-    let child = node.named_children(&mut cursor).find(|child| child.kind() == kind);
-    child
+
+    node.named_children(&mut cursor).find(|child| child.kind() == kind)
 }
 
 // Python Implementation
@@ -528,6 +568,10 @@ pub struct HTMLLanguage;
 
 #[cfg(feature = "html")]
 impl LanguageSupport for HTMLLanguage {
+    fn search_semantics(&self) -> SearchSemantics {
+        SearchSemantics::Markup
+    }
+
     fn name(&self) -> &'static str {
         "html"
     }
@@ -538,7 +582,7 @@ impl LanguageSupport for HTMLLanguage {
         tree_sitter_html::LANGUAGE.into()
     }
     fn call_node_types(&self) -> &[&'static str] {
-        &["attribute", "start_tag", "script_element", "element"]
+        &["attribute", "start_tag", "script_element", "element", "text"]
     }
 
     fn get_function_name<'a>(&self, node: &Node, source: &'a [u8]) -> Option<&'a str> {
@@ -548,12 +592,19 @@ impl LanguageSupport for HTMLLanguage {
         // names like `th:utext`, `th:replace`, or tag names like `textarea`
         // resolve as the matchable "function" name for search rules.
         match node.kind() {
-            "attribute" => node
-                .child_by_field_name("name")
-                .or_else(|| {
-                    crate::common::CommonUtils::find_child(node, |c| c.kind() == "attribute_name")
+            "text" => django_template_name_from_text(get_node_text_slice(node, source)),
+            "attribute" => {
+                let attr_text = get_node_text_slice(node, source);
+                django_template_name_from_text(attr_text).or_else(|| {
+                    node.child_by_field_name("name")
+                        .or_else(|| {
+                            crate::common::CommonUtils::find_child(node, |c| {
+                                c.kind() == "attribute_name"
+                            })
+                        })
+                        .map(|child| get_node_text_slice(&child, source))
                 })
-                .map(|child| get_node_text_slice(&child, source)),
+            }
             "start_tag" | "element" => node
                 .child_by_field_name("name")
                 .or_else(|| {
@@ -566,6 +617,9 @@ impl LanguageSupport for HTMLLanguage {
     }
 
     fn get_arguments_node<'a>(&self, node: &'a Node) -> Option<Node<'a>> {
+        if node.kind() == "text" {
+            return Some(*node);
+        }
         if node.kind() == "attribute" {
             if let Some(value_node) = node.child_by_field_name("value") {
                 return Some(value_node);
@@ -594,6 +648,10 @@ pub struct DjangoTemplateLanguage;
 
 #[cfg(feature = "django")]
 impl LanguageSupport for DjangoTemplateLanguage {
+    fn search_semantics(&self) -> SearchSemantics {
+        SearchSemantics::Markup
+    }
+
     fn name(&self) -> &'static str {
         "django"
     }
@@ -609,28 +667,13 @@ impl LanguageSupport for DjangoTemplateLanguage {
 
     fn get_function_name<'a>(&self, node: &Node, source: &'a [u8]) -> Option<&'a str> {
         match node.kind() {
-            "text" => {
-                let text = get_node_text_slice(node, source);
-
-                // Check for Django template patterns (return static strings for consistent lifetimes)
-                if text.contains("|safe") {
-                    Some("|safe")
-                } else if text.contains("|mark_safe") {
-                    Some("|mark_safe")
-                } else if text.contains("{% autoescape off %}") {
-                    Some("{% autoescape off %}")
-                } else if text.contains("{{") && text.contains("}}") {
-                    Some("{{")
-                } else if text.contains("{% include") {
-                    Some("{% include")
-                } else if text.contains("{{") || text.contains("{%") {
-                    Some("django_template")
-                } else {
-                    None
-                }
-            }
+            "text" => django_template_name_from_text(get_node_text_slice(node, source)),
             "attribute" => {
-                node.child_by_field_name("name").map(|child| get_node_text_slice(&child, source))
+                let attr_text = get_node_text_slice(node, source);
+                django_template_name_from_text(attr_text).or_else(|| {
+                    node.child_by_field_name("name")
+                        .map(|child| get_node_text_slice(&child, source))
+                })
             }
             "script_element" => Some("script"),
             _ => None,
@@ -658,5 +701,37 @@ impl LanguageSupport for DjangoTemplateLanguage {
             }
             _ => node.child_by_field_name("value"),
         }
+    }
+}
+
+// SQL Implementation — text-based matching; the JS grammar is a no-op host.
+// `call_node_types()` names the parse-tree root, so `traverse_calls_only` yields
+// exactly one node per file and `get_function_name` hands rules the whole file
+// as the text to match against.
+#[cfg(feature = "sql")]
+pub struct SQLLanguage;
+
+#[cfg(feature = "sql")]
+impl LanguageSupport for SQLLanguage {
+    fn name(&self) -> &'static str {
+        "sql"
+    }
+    fn file_extension(&self) -> &'static str {
+        ".sql"
+    }
+    fn tree_sitter_language(&self) -> Language {
+        tree_sitter_javascript::LANGUAGE.into()
+    }
+    fn call_node_types(&self) -> &[&'static str] {
+        &["program"]
+    }
+
+    fn get_function_name<'a>(&self, node: &Node, source: &'a [u8]) -> Option<&'a str> {
+        let text = &source[node.start_byte()..node.end_byte()];
+        std::str::from_utf8(text).ok()
+    }
+
+    fn get_arguments_node<'a>(&self, _node: &'a Node) -> Option<Node<'a>> {
+        None // Not used for simple text matching
     }
 }

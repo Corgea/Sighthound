@@ -3,8 +3,8 @@ use crate::config::filters::SKIP_DIRS;
 use crate::parser::get_node_text;
 use crate::rules::FileTypes;
 use anyhow::Result;
-use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::WalkBuilder;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use once_cell::sync::Lazy;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
@@ -194,10 +194,16 @@ pub(crate) fn is_html_dom_xss_fallback(finding: &crate::models::Finding) -> bool
     finding.has_tag("html-inline-dom-xss-001")
 }
 
-/// Prefer a source-to-sink DOM-XSS result over the equivalent legacy HTML fallback.
+/// Search findings that a precise taint result on the same sink line supersedes:
+/// the inline-script fallback and html_security's `document.write` rule.
+fn is_superseded_by_precise_dom_xss(finding: &crate::models::Finding) -> bool {
+    is_html_dom_xss_fallback(finding) || finding.has_tag("document-write")
+}
+
+/// Prefer a source-to-sink DOM-XSS result over the equivalent legacy HTML fallbacks.
 #[doc(hidden)]
 pub fn prefer_precise_html_dom_xss(findings: &mut Vec<crate::models::Finding>) {
-    if !findings.iter().any(is_html_dom_xss_fallback) {
+    if !findings.iter().any(is_superseded_by_precise_dom_xss) {
         return;
     }
 
@@ -213,7 +219,7 @@ pub fn prefer_precise_html_dom_xss(findings: &mut Vec<crate::models::Finding>) {
         .collect::<std::collections::BTreeSet<_>>();
 
     findings.retain(|finding| {
-        !is_html_dom_xss_fallback(finding)
+        !is_superseded_by_precise_dom_xss(finding)
             || !precise.contains(&(finding.file.clone(), finding.line, finding.cwe_id.clone()))
     });
 }
@@ -290,6 +296,9 @@ pub fn detect_language_from_path(file_path: &Path) -> Option<&'static str> {
         // InterSystems ObjectScript class and routine sources
         "cls" | "mac" | "inc" | "int" | "rtn" => Some("objectscript"),
 
+        // SQL, DDL and DML scripts (text-matched, no SQL grammar)
+        "sql" | "ddl" | "dml" => Some("sql"),
+
         // JavaScript extensions (including modern variants)
         "js" | "mjs" | "cjs" | "jsx" => Some("javascript"),
 
@@ -361,10 +370,10 @@ fn discover_files_parallel(
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
-            if e.file_type().is_dir() {
-                if let Some(name) = e.file_name().to_str() {
-                    return !should_skip_dir(name, include_test_fixtures);
-                }
+            if e.file_type().is_dir()
+                && let Some(name) = e.file_name().to_str()
+            {
+                return !should_skip_dir(name, include_test_fixtures);
             }
             true
         })
@@ -373,11 +382,7 @@ fn discover_files_parallel(
             entry.ok().and_then(|e| {
                 if e.path().is_file() {
                     // Skip files that are ignored by Git
-                    if is_git_ignored(e.path()) {
-                        None
-                    } else {
-                        Some(e.path().to_path_buf())
-                    }
+                    if is_git_ignored(e.path()) { None } else { Some(e.path().to_path_buf()) }
                 } else {
                     None
                 }
@@ -422,10 +427,10 @@ fn discover_files_sequential(
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
-            if e.file_type().is_dir() {
-                if let Some(name) = e.file_name().to_str() {
-                    return !should_skip_dir(name, include_test_fixtures);
-                }
+            if e.file_type().is_dir()
+                && let Some(name) = e.file_name().to_str()
+            {
+                return !should_skip_dir(name, include_test_fixtures);
             }
             true
         })
@@ -433,17 +438,15 @@ fn discover_files_sequential(
     {
         if entry.path().is_file() {
             // Skip files that are ignored by Git
-            if !is_git_ignored(entry.path()) {
-                if let Some(language) = detect_language_from_path(entry.path()) {
-                    files_by_language
-                        .entry(language.to_string())
-                        .or_insert_with(|| {
-                            Vec::with_capacity(
-                                crate::config::ScanDefaults::ESTIMATED_FILES_PER_LANG,
-                            )
-                        })
-                        .push(entry.path().to_path_buf());
-                }
+            if !is_git_ignored(entry.path())
+                && let Some(language) = detect_language_from_path(entry.path())
+            {
+                files_by_language
+                    .entry(language.to_string())
+                    .or_insert_with(|| {
+                        Vec::with_capacity(crate::config::ScanDefaults::ESTIMATED_FILES_PER_LANG)
+                    })
+                    .push(entry.path().to_path_buf());
             }
         }
     }
@@ -637,6 +640,85 @@ impl AstUtils {
         let html_sanitizers =
             ["DOMPurify.sanitize(", "validator.escape(", "xss(", "escapeHtml(", "encodeHTML("];
         html_sanitizers.iter().any(|pat| code.contains(pat))
+            || Self::is_textcontent_escape_innerhtml_read(code)
+    }
+
+    /// `el.textContent = x; return el.innerHTML` encodes HTML. Not XSS.
+    /// An `outerHTML` write in the same snippet is a separate sink.
+    pub fn is_textcontent_escape_innerhtml_read(code: &str) -> bool {
+        CommonUtils::assignment_follows_dom_property(code, "textContent")
+            && code.contains(".innerHTML")
+            && !CommonUtils::assignment_follows_dom_property(code, "innerHTML")
+            && !CommonUtils::assignment_follows_dom_property(code, "outerHTML")
+    }
+
+    /// Function/arrow timer args are not CWE-95. Parentheses around a value
+    /// (`(userInput)`) are not a callback. A later non-callback timer in the
+    /// same snippet is still a sink.
+    pub fn is_timer_callback_eval_sink(sink_pattern: &str, node_text: &str) -> bool {
+        if !sink_pattern.contains("setTimeout") && !sink_pattern.contains("setInterval") {
+            return false;
+        }
+        let lower = node_text.to_ascii_lowercase();
+        let mut saw_callback = false;
+        for name in ["settimeout", "setinterval"] {
+            let mut search = 0;
+            while let Some(rel) = lower.get(search..).and_then(|rest| rest.find(name)) {
+                let idx = search + rel;
+                let after_name = lower[idx + name.len()..].trim_start();
+                if let Some(args) = after_name.strip_prefix('(') {
+                    if !Self::starts_with_timer_callback_arg(args.trim_start()) {
+                        return false;
+                    }
+                    saw_callback = true;
+                }
+                search = idx + name.len();
+            }
+        }
+        saw_callback
+    }
+
+    fn starts_with_timer_callback_arg(args: &str) -> bool {
+        if args.starts_with('(') {
+            return Self::paren_group_is_timer_callback(args);
+        }
+        for keyword in ["function", "async"] {
+            if args.strip_prefix(keyword).is_some_and(|rest| {
+                rest.is_empty()
+                    || rest.starts_with('(')
+                    || rest.starts_with(|c: char| c.is_whitespace())
+            }) {
+                return true;
+            }
+        }
+        let ident_end = args
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
+            .unwrap_or(args.len());
+        ident_end > 0 && args[ident_end..].trim_start().starts_with("=>")
+    }
+
+    fn paren_group_is_timer_callback(args: &str) -> bool {
+        let mut depth = 0;
+        for (i, c) in args.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let inner = args.get(1..i).unwrap_or("").trim();
+                        let after = args.get(i + 1..).unwrap_or("").trim_start();
+                        // `(fn)()` / `(() => x)()` is an IIFE result, not a callback.
+                        if after.starts_with('(') {
+                            return false;
+                        }
+                        return after.starts_with("=>")
+                            || Self::starts_with_timer_callback_arg(inner);
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     fn check_python_sanitization(code: &str) -> bool {
@@ -818,5 +900,46 @@ mod tests {
             .expect("discovery should succeed");
 
         assert!(result.is_empty());
+    }
+
+    #[test]
+    fn textcontent_write_then_innerhtml_read_is_escape() {
+        assert!(AstUtils::is_textcontent_escape_innerhtml_read(
+            "div.textContent = text; return div.innerHTML"
+        ));
+        assert!(!AstUtils::is_textcontent_escape_innerhtml_read("el.innerHTML = location.hash"));
+        assert!(!AstUtils::is_textcontent_escape_innerhtml_read(
+            "div.textContent = text; return div.innerHTML; el.outerHTML = user"
+        ));
+    }
+
+    #[test]
+    fn timer_callback_skip_keeps_ident_and_string_eval() {
+        let sink = "setTimeout(";
+        assert!(AstUtils::is_timer_callback_eval_sink(
+            sink,
+            "setTimeout(function () { paint(); }, 0)"
+        ));
+        assert!(AstUtils::is_timer_callback_eval_sink(sink, "setTimeout(() => paint(), 0)"));
+        assert!(AstUtils::is_timer_callback_eval_sink(sink, "setTimeout(x => paint(x), 0)"));
+        assert!(AstUtils::is_timer_callback_eval_sink(
+            sink,
+            "setTimeout((function () { paint(); }), 0)"
+        ));
+        assert!(!AstUtils::is_timer_callback_eval_sink(
+            sink,
+            "setTimeout((function () { return userInput; })(), 0)"
+        ));
+        assert!(!AstUtils::is_timer_callback_eval_sink(sink, "setTimeout((() => userInput)(), 0)"));
+        assert!(!AstUtils::is_timer_callback_eval_sink(sink, "setTimeout(functionName, 1000)"));
+        assert!(!AstUtils::is_timer_callback_eval_sink(sink, "setTimeout(userInput, 1000)"));
+        assert!(!AstUtils::is_timer_callback_eval_sink(sink, "setTimeout(userInput)"));
+        assert!(!AstUtils::is_timer_callback_eval_sink(sink, "setTimeout((userInput), 1000)"));
+        assert!(!AstUtils::is_timer_callback_eval_sink(sink, "setTimeout((event.data), 1000)"));
+        assert!(!AstUtils::is_timer_callback_eval_sink(sink, "setTimeout(event.data, 1000)"));
+        assert!(!AstUtils::is_timer_callback_eval_sink(
+            sink,
+            "setTimeout(function () { paint(); }, 0); setTimeout('alert(' + userInput, 1000)"
+        ));
     }
 }

@@ -46,10 +46,10 @@ impl CommonUtils {
         }
 
         // Try filename only
-        if let Some(filename) = std::path::Path::new(file_path).file_name() {
-            if let Some(filename_str) = filename.to_str() {
-                return Self::matches_unified_pattern(pattern, filename_str);
-            }
+        if let Some(filename) = std::path::Path::new(file_path).file_name()
+            && let Some(filename_str) = filename.to_str()
+        {
+            return Self::matches_unified_pattern(pattern, filename_str);
         }
 
         false
@@ -66,20 +66,62 @@ impl CommonUtils {
             return false;
         }
 
-        // Special handling for DOM property patterns like *.innerHTML
-        if let Some(property) = pattern.strip_prefix("*.") {
-            // Remove "*."
-
-            // Handle TypeScript casting syntax: (element.innerHTML as Type) = value
-            if text.contains(&format!(".{}", property)) {
-                // Check for assignment context
-                if text.contains('=') && !text.contains("==") && !text.contains("!=") {
-                    return true;
-                }
-            }
+        // `*.innerHTML` matches assignment to that property only (not any `=`
+        // in the snippet). Optional TS `as` cast: `(el.innerHTML as T) = x`.
+        if pattern
+            .strip_prefix("*.")
+            .is_some_and(|property| Self::assignment_follows_dom_property(text, property))
+        {
+            return true;
         }
 
         Self::matches_unified_pattern(pattern, text)
+    }
+
+    pub(crate) fn is_html_write_source_property(property: &str) -> bool {
+        property == "innerHTML" || property == "outerHTML"
+    }
+
+    /// `.innerHTML = x`, `.innerHTML+=x`, `.innerHTML||=x`, or `(el.innerHTML as T) = x`.
+    pub(crate) fn assignment_follows_dom_property(text: &str, property: &str) -> bool {
+        Self::any_dom_property(text, property, Self::suffix_looks_like_dom_assignment)
+    }
+
+    /// `.prop` used as a read, not the left-hand side of an assignment.
+    pub(crate) fn dom_property_has_unassigned_use(text: &str, property: &str) -> bool {
+        Self::any_dom_property(text, property, |after| {
+            !Self::suffix_looks_like_dom_assignment(after)
+        })
+    }
+
+    fn any_dom_property(text: &str, property: &str, pred: impl Fn(&str) -> bool) -> bool {
+        let needle = format!(".{}", property);
+        let mut search = 0;
+        while let Some(rel) = text.get(search..).and_then(|rest| rest.find(&needle)) {
+            let idx = search + rel + needle.len();
+            if pred(&text[idx..]) {
+                return true;
+            }
+            search = idx;
+        }
+        false
+    }
+
+    fn suffix_looks_like_dom_assignment(after: &str) -> bool {
+        let after = after.trim_start();
+        if after.starts_with("+=")
+            || after.starts_with("||=")
+            || after.starts_with("&&=")
+            || after.starts_with("??=")
+            || (after.starts_with('=') && !after.starts_with("=="))
+        {
+            return true;
+        }
+        let Some(rest) = after.strip_prefix("as ") else {
+            return false;
+        };
+        rest.find(')')
+            .is_some_and(|paren| Self::suffix_looks_like_dom_assignment(&rest[paren + 1..]))
     }
 
     /// Context-aware taint pattern matching with additional filtering
@@ -131,12 +173,11 @@ impl CommonUtils {
             }
 
             // Also try matching against just the filename
-            if let Some(filename) = std::path::Path::new(text).file_name() {
-                if let Some(filename_str) = filename.to_str() {
-                    if glob_pattern.matches(filename_str) {
-                        return true;
-                    }
-                }
+            if let Some(filename) = std::path::Path::new(text).file_name()
+                && let Some(filename_str) = filename.to_str()
+                && glob_pattern.matches(filename_str)
+            {
+                return true;
             }
         }
 
@@ -286,11 +327,7 @@ impl CommonUtils {
 
         let result = Self::extract_clean_variable_name(target);
 
-        if return_empty_on_none && result.is_none() {
-            Some(String::new())
-        } else {
-            result
-        }
+        if return_empty_on_none && result.is_none() { Some(String::new()) } else { result }
     }
 
     /// Extract clean variable name from complex expressions
@@ -417,21 +454,21 @@ impl CommonUtils {
                 }
                 '}' if brace_depth > 0 => {
                     brace_depth -= 1;
-                    if brace_depth == 0 {
-                        if let Some(start) = current_start.take() {
-                            // Extract the variable using character indices, not byte indices
-                            let raw_var: String = chars[start..i].iter().collect();
-                            let raw_var = raw_var.trim();
-                            // Strip format specifiers after ':' or '!'
-                            let clean_var =
-                                raw_var.split([':', '!'].as_ref()).next().unwrap_or("").trim();
-                            if Self::is_valid_variable_name(clean_var) {
-                                log::debug!("[F_STRING_EXTRACT] Found variable: {}", clean_var);
-                                variables.push(clean_var.to_string());
-                            } else {
-                                // For complex expressions, try to extract simple variables
-                                variables.extend(Self::extract_simple_variables(clean_var));
-                            }
+                    if brace_depth == 0
+                        && let Some(start) = current_start.take()
+                    {
+                        // Extract the variable using character indices, not byte indices
+                        let raw_var: String = chars[start..i].iter().collect();
+                        let raw_var = raw_var.trim();
+                        // Strip format specifiers after ':' or '!'
+                        let clean_var =
+                            raw_var.split([':', '!'].as_ref()).next().unwrap_or("").trim();
+                        if Self::is_valid_variable_name(clean_var) {
+                            log::debug!("[F_STRING_EXTRACT] Found variable: {}", clean_var);
+                            variables.push(clean_var.to_string());
+                        } else {
+                            // For complex expressions, try to extract simple variables
+                            variables.extend(Self::extract_simple_variables(clean_var));
                         }
                     }
                 }
@@ -468,17 +505,17 @@ impl CommonUtils {
                 dollar_brace_depth += 1;
             } else if chars[i] == '}' && dollar_brace_depth > 0 {
                 dollar_brace_depth -= 1;
-                if dollar_brace_depth == 0 {
-                    if let Some(start) = current_start.take() {
-                        // Extract the expression inside ${}
-                        let raw_expr: String = chars[start..i].iter().collect();
-                        let raw_expr = raw_expr.trim();
+                if dollar_brace_depth == 0
+                    && let Some(start) = current_start.take()
+                {
+                    // Extract the expression inside ${}
+                    let raw_expr: String = chars[start..i].iter().collect();
+                    let raw_expr = raw_expr.trim();
 
-                        log::debug!("[TEMPLATE_LITERAL_EXTRACT] Found expression: '{}'", raw_expr);
+                    log::debug!("[TEMPLATE_LITERAL_EXTRACT] Found expression: '{}'", raw_expr);
 
-                        // Extract variables from the expression
-                        variables.extend(Self::extract_all_variables(raw_expr));
-                    }
+                    // Extract variables from the expression
+                    variables.extend(Self::extract_all_variables(raw_expr));
                 }
             }
 
@@ -486,10 +523,11 @@ impl CommonUtils {
         }
 
         // Also extract assignment target if this is an assignment with template literal
-        if expr.contains('=') && expr.contains('`') {
-            if let Some(var) = Self::extract_variable_from_assignment(expr, false) {
-                variables.push(var);
-            }
+        if expr.contains('=')
+            && expr.contains('`')
+            && let Some(var) = Self::extract_variable_from_assignment(expr, false)
+        {
+            variables.push(var);
         }
 
         variables
@@ -750,5 +788,44 @@ impl CommonUtils {
                 "Cannot specify --rules-path without language in auto-detection mode"
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CommonUtils;
+
+    #[test]
+    fn assignment_follows_dom_property_requires_this_property() {
+        assert!(CommonUtils::assignment_follows_dom_property(
+            "el.innerHTML = location.hash",
+            "innerHTML"
+        ));
+        assert!(!CommonUtils::assignment_follows_dom_property(
+            "el.textContent = x; return el.innerHTML",
+            "innerHTML"
+        ));
+        assert!(CommonUtils::assignment_follows_dom_property(
+            "el.textContent = x; return el.innerHTML",
+            "textContent"
+        ));
+        assert!(CommonUtils::assignment_follows_dom_property(
+            "(el.innerHTML as string) = x",
+            "innerHTML"
+        ));
+        assert!(CommonUtils::assignment_follows_dom_property("el.innerHTML ||= html", "innerHTML"));
+        assert!(CommonUtils::assignment_follows_dom_property("el.innerHTML &&= html", "innerHTML"));
+        assert!(CommonUtils::assignment_follows_dom_property("el.innerHTML ??= html", "innerHTML"));
+        assert!(!CommonUtils::assignment_follows_dom_property(
+            "(el.innerHTML as string) == x",
+            "innerHTML"
+        ));
+    }
+
+    #[test]
+    fn html_write_source_property_is_inner_or_outer_html() {
+        assert!(CommonUtils::is_html_write_source_property("innerHTML"));
+        assert!(CommonUtils::is_html_write_source_property("outerHTML"));
+        assert!(!CommonUtils::is_html_write_source_property("textContent"));
     }
 }
