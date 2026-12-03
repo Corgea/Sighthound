@@ -221,6 +221,21 @@ fn embedded_js_dom_xss_search_only_filters_ineligible_scripts() {
         unsafe_findings.is_empty(),
         "ineligible scripts produced fallbacks: {unsafe_findings:#?}"
     );
+
+    let mut kept_fallback_lines = findings
+        .iter()
+        .filter(|finding| {
+            finding.file.ends_with("embedded_dom_xss_fallback.html")
+                && finding.has_tag("html-inline-dom-xss-001")
+        })
+        .map(|finding| finding.line)
+        .collect::<Vec<_>>();
+    kept_fallback_lines.sort_unstable();
+    assert_eq!(
+        kept_fallback_lines,
+        vec![OVERLAP_LINE, FALLBACK_LINE],
+        "fallbacks inside executable scripts must survive the search-only scan"
+    );
 }
 
 #[test]
