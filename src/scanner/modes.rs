@@ -153,9 +153,6 @@ fn load_rules(cli: &Cli, context: &ScanContext) -> Result<Rules> {
     }
 }
 
-/// For HTML, load the canonical frontend DOM-XSS taint rule from the file rules
-/// tree so embedded-script scanning has parity with embedded-rules mode. Returns `None`
-/// for other languages.
 fn load_file_dom_xss_taint_rule(language: &str, base_rules_dir: &str) -> Option<Rules> {
     if language != "html" {
         return None;

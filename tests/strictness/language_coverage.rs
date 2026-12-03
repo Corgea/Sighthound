@@ -386,8 +386,6 @@ fn html_only_single_file_scan_runs_embedded_dom_xss_taint() {
     );
     let path = file.to_str().unwrap();
 
-    // The HTML pack carries the embedded-script DOM-XSS taint rule, so taint runs
-    // instead of hitting the zero-taint-rule skip.
     run_json_scan_ok(&[path, "--output-format", "json"]);
     let text = run_cli_raw(&[path]);
     let stderr = String::from_utf8_lossy(&text.stderr);

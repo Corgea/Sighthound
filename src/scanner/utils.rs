@@ -194,20 +194,16 @@ pub(crate) fn is_html_dom_xss_fallback(finding: &crate::models::Finding) -> bool
     finding.has_tag("html-inline-dom-xss-001")
 }
 
-/// Search findings that a precise taint result on the same sink line supersedes:
-/// the inline-script fallback and html_security's `document.write` rule.
 fn is_superseded_by_precise_dom_xss(finding: &crate::models::Finding) -> bool {
     is_html_dom_xss_fallback(finding) || finding.has_tag("document-write")
 }
 
-/// Prefer a source-to-sink DOM-XSS result over the equivalent legacy HTML fallbacks.
 #[doc(hidden)]
 pub fn prefer_precise_html_dom_xss(findings: &mut Vec<crate::models::Finding>) {
     if !findings.iter().any(is_superseded_by_precise_dom_xss) {
         return;
     }
 
-    // Owned keys so the set doesn't borrow `findings` during `retain`.
     let precise = findings
         .iter()
         .filter(|finding| {

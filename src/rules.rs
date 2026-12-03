@@ -11,8 +11,6 @@ use crate::language::LanguageSupport;
 // Re-export for backward compatibility
 pub use crate::models::{Condition, FileTypes, UnifiedRule};
 
-/// The canonical frontend DOM-XSS taint rule, shared between standalone JavaScript
-/// scanning and embedded `<script>` scanning in HTML/Django templates.
 pub(crate) const FRONTEND_DOM_XSS_TAINT_RULE_ID: &str = "js-dom-xss-taint-001";
 
 pub(crate) fn is_frontend_dom_xss_taint_rule(rule: &UnifiedRule) -> bool {
@@ -216,8 +214,7 @@ impl Rules {
         Ok(merged)
     }
 
-    /// Keep at most one copy of the canonical frontend DOM-XSS taint rule, which can be
-    /// loaded both for JavaScript and for HTML/Django embedded-script scanning.
+    // Loaded both for JavaScript and for HTML embedded-script scanning.
     pub fn dedupe_frontend_dom_xss_rule(&mut self) {
         let mut seen = false;
         self.rules.retain(|rule| {
@@ -230,7 +227,6 @@ impl Rules {
         });
     }
 
-    /// Extract the canonical frontend DOM-XSS taint rule as a single-rule set.
     pub fn frontend_dom_xss_rule_only(&self) -> Option<Self> {
         self.rules
             .iter()

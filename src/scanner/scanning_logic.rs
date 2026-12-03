@@ -3,7 +3,9 @@
 use crate::common::CommonUtils;
 use crate::language::SearchSemantics;
 use crate::scanner::ast_provenance;
-use crate::scanner::flow_tracker::{SCOPE_SEPARATOR, TaintVariableInfo, VariableFlowTracker};
+use crate::scanner::flow_tracker::{
+    EMBEDDED_JS_SCOPE_SEPARATOR, TaintVariableInfo, VariableFlowTracker,
+};
 use crate::scanner::scan_context::{EnhancedSearchContext, SinkSite, TaintScanContext};
 use crate::scanner::taint_utils::{TaintExpressionUtils, TaintRuleDeduplicator};
 
@@ -989,12 +991,11 @@ impl ScanningLogic {
         (parameter.kind() == "identifier").then_some(parameter)
     }
 
-    /// Returns `(parameter_name, source_line, source_pattern, assignment_code)` when `node` is
-    /// a `.then` callback whose receiver chain matches a taint source pattern.
     fn promise_fulfillment_source(
         node: tree_sitter::Node,
         ctx: &TaintScanContext,
-    ) -> Option<(String, usize, String, String)> {
+        func_name: &str,
+    ) -> Option<(String, TaintVariableInfo)> {
         if !matches!(node.kind(), "arrow_function" | "function_expression") {
             return None;
         }
@@ -1028,9 +1029,12 @@ impl ScanningLogic {
         let source_pattern = ctx.rule_deduplicator.matches_source_pattern(&source_chain)?;
         Some((
             crate::parser::get_node_text(&parameter, ctx.source),
-            source_root.start_position().row + 1,
-            source_pattern,
-            assignment_code,
+            TaintVariableInfo {
+                source_line: source_root.start_position().row + 1,
+                source_pattern,
+                source_function: func_name.to_string(),
+                assignment_code,
+            },
         ))
     }
 
@@ -1040,21 +1044,11 @@ impl ScanningLogic {
         func_name: &str,
         flow_tracker: &mut VariableFlowTracker,
     ) {
-        let Some((parameter, source_line, source_pattern, assignment_code)) =
-            Self::promise_fulfillment_source(*node, ctx)
-        else {
-            return;
-        };
-
-        flow_tracker.record_tainted_variable(
-            parameter,
-            TaintVariableInfo {
-                source_line,
-                source_pattern,
-                source_function: func_name.to_string(),
-                assignment_code,
-            },
-        );
+        if let Some((parameter, taint_info)) =
+            Self::promise_fulfillment_source(*node, ctx, func_name)
+        {
+            flow_tracker.record_tainted_variable(parameter, taint_info);
+        }
     }
 
     /// If `node_text` is an assignment whose value matches a taint source pattern (and isn't
@@ -1156,9 +1150,6 @@ impl ScanningLogic {
         );
     }
 
-    /// Taint `target_var` from its first tainted dependency, keeping the dependency's
-    /// source and recording the propagating statement. A target that already has its own
-    /// taint record (a direct source match) keeps it: that attribution is more precise.
     fn inherit_dependency_taint(
         flow_tracker: &mut VariableFlowTracker,
         target_var: &str,
@@ -1166,6 +1157,7 @@ impl ScanningLogic {
         func_name: &str,
         node_text: &str,
     ) {
+        // A target with its own direct source keeps it: that attribution is more precise.
         if flow_tracker.is_variable_tainted(target_var, func_name).is_some() {
             return;
         }
@@ -1190,11 +1182,8 @@ impl ScanningLogic {
         }
     }
 
-    /// Function context used for taint scoping. For embedded JavaScript the context is
-    /// the scope chain from `global` to the innermost function, with anonymous functions
-    /// named by position (`global > closure@4:58`). Taint recorded in an outer scope stays
-    /// visible inside nested callbacks, while sibling callbacks that reuse a parameter
-    /// name do not share taint.
+    // Embedded JavaScript uses a scope chain (`global > closure@4:58`) so outer-scope taint
+    // reaches nested callbacks while sibling callbacks that reuse a parameter name stay apart.
     fn taint_function_context(node: &tree_sitter::Node, ctx: &TaintScanContext) -> String {
         if !ctx.is_embedded_javascript {
             return crate::scanner::utils::AstUtils::get_function_context(node, ctx.source);
@@ -1203,9 +1192,8 @@ impl ScanningLogic {
         let mut current = Some(*node);
         while let Some(scope_node) = current {
             if crate::scanner::utils::AstUtils::is_function_node(&scope_node) {
-                // Only a real `name` field counts: the loose identifier fallback in
-                // `extract_function_name` would report an arrow function's parameter
-                // as its name, recreating the cross-callback collision.
+                // `extract_function_name` would report an arrow function's parameter as its
+                // name, so only a real `name` field counts.
                 scopes.push(match scope_node.child_by_field_name("name") {
                     Some(name) => crate::parser::get_node_text(&name, ctx.source),
                     None => {
@@ -1218,7 +1206,7 @@ impl ScanningLogic {
         }
         scopes.push("global".to_string());
         scopes.reverse();
-        scopes.join(SCOPE_SEPARATOR)
+        scopes.join(EMBEDDED_JS_SCOPE_SEPARATOR)
     }
 
     /// Phase 1 per-node step: track function-parameter and assignment taint sources, and
@@ -1395,8 +1383,8 @@ impl ScanningLogic {
         {
             return;
         }
-        // For assignments, match sources against the assigned value only, so the sink's
-        // own property access (e.g. `element.innerHTML = ...`) cannot match as the source.
+        // Match sources against the assigned value only, so the sink's own property access
+        // (`element.innerHTML = ...`) cannot match as the source.
         let assigned_value = is_assignment
             .then(|| node.child_by_field_name("right"))
             .flatten()
@@ -1631,7 +1619,6 @@ impl ScanningLogic {
         Self::scan_taint_rules(filepath, false, source, tree, taint_rules, language_support)
     }
 
-    /// Scan the JavaScript embedded in an HTML/Django template (parsed via included ranges).
     pub(crate) fn scan_embedded_javascript_taint_rules(
         filepath: &str,
         source: &[u8],
@@ -1652,9 +1639,7 @@ impl ScanningLogic {
     ) -> Vec<crate::models::Finding> {
         let mut findings = Vec::new();
 
-        // Rule applicability is extension-based, so embedded scripts match JavaScript
-        // rules through a synthetic "<file>.embedded.js" name while findings keep
-        // reporting the real template path.
+        // Rule applicability is extension-based; findings keep the real template path.
         let applicability_path: std::borrow::Cow<str> = if is_embedded_javascript {
             format!("{filepath}.embedded.js").into()
         } else {
