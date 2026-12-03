@@ -130,13 +130,13 @@ impl VariableFlowTracker {
         }
     }
 
-    /// Check if variable is likely global/passed between functions (reusing existing logic)
     /// Embedded JavaScript contexts are scope chains (`global > outer > closure@4:58`);
     /// other languages use bare function names, which never contain the separator.
     fn is_enclosing_scope(source_function: &str, function: &str) -> bool {
         function.strip_prefix(source_function).is_some_and(|rest| rest.starts_with(SCOPE_SEPARATOR))
     }
 
+    /// Check if variable is likely global/passed between functions (reusing existing logic)
     fn is_global_variable(var_name: &str) -> bool {
         // Simple heuristics for global variables
         var_name.to_uppercase() == var_name || // ALL_CAPS
