@@ -3,7 +3,7 @@
 use crate::common::CommonUtils;
 use crate::language::SearchSemantics;
 use crate::scanner::ast_provenance;
-use crate::scanner::flow_tracker::{TaintVariableInfo, VariableFlowTracker};
+use crate::scanner::flow_tracker::{SCOPE_SEPARATOR, TaintVariableInfo, VariableFlowTracker};
 use crate::scanner::scan_context::{EnhancedSearchContext, SinkSite, TaintScanContext};
 use crate::scanner::taint_utils::{TaintExpressionUtils, TaintRuleDeduplicator};
 
@@ -1171,31 +1171,35 @@ impl ScanningLogic {
         }
     }
 
-    /// Function context used for taint scoping. For embedded JavaScript, anonymous
-    /// enclosing functions get a positional `closure@line:column` identity instead of
-    /// collapsing into "global", so taint recorded for one callback's parameter cannot
-    /// leak into another callback that reuses the same parameter name.
+    /// Function context used for taint scoping. For embedded JavaScript the context is
+    /// the scope chain from `global` to the innermost function, with anonymous functions
+    /// named by position (`global > closure@4:58`). Taint recorded in an outer scope stays
+    /// visible inside nested callbacks, while sibling callbacks that reuse a parameter
+    /// name do not share taint.
     fn taint_function_context(node: &tree_sitter::Node, ctx: &TaintScanContext) -> String {
         if !ctx.is_embedded_javascript {
             return crate::scanner::utils::AstUtils::get_function_context(node, ctx.source);
         }
-        let mut current = *node;
-        loop {
-            if crate::scanner::utils::AstUtils::is_function_node(&current) {
+        let mut scopes = Vec::new();
+        let mut current = Some(*node);
+        while let Some(scope_node) = current {
+            if crate::scanner::utils::AstUtils::is_function_node(&scope_node) {
                 // Only a real `name` field counts: the loose identifier fallback in
                 // `extract_function_name` would report an arrow function's parameter
                 // as its name, recreating the cross-callback collision.
-                if let Some(name) = current.child_by_field_name("name") {
-                    return crate::parser::get_node_text(&name, ctx.source);
-                }
-                let position = current.start_position();
-                return format!("closure@{}:{}", position.row + 1, position.column + 1);
+                scopes.push(match scope_node.child_by_field_name("name") {
+                    Some(name) => crate::parser::get_node_text(&name, ctx.source),
+                    None => {
+                        let position = scope_node.start_position();
+                        format!("closure@{}:{}", position.row + 1, position.column + 1)
+                    }
+                });
             }
-            match current.parent() {
-                Some(parent) => current = parent,
-                None => return "global".to_string(),
-            }
+            current = scope_node.parent();
         }
+        scopes.push("global".to_string());
+        scopes.reverse();
+        scopes.join(SCOPE_SEPARATOR)
     }
 
     /// Phase 1 per-node step: track function-parameter and assignment taint sources, and

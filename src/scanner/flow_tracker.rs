@@ -1,5 +1,8 @@
 #![allow(clippy::too_many_arguments, clippy::large_enum_variant, clippy::needless_range_loop)]
 
+/// Joins the scopes of an embedded-JavaScript taint context, outermost first.
+pub(crate) const SCOPE_SEPARATOR: &str = " > ";
+
 #[derive(Debug)]
 pub(crate) struct VariableFlowTracker {
     /// Maps variable names to their taint source information
@@ -73,8 +76,11 @@ impl VariableFlowTracker {
                 info.source_pattern
             );
 
-            // Same function or global variable
-            if info.source_function == function || Self::is_global_variable(var_name) {
+            // Same function, an enclosing scope, or a global variable
+            if info.source_function == function
+                || Self::is_enclosing_scope(&info.source_function, function)
+                || Self::is_global_variable(var_name)
+            {
                 log::debug!(
                     "[CHECK_TAINT] Variable '{}' is tainted (function match or global)",
                     var_name
@@ -125,6 +131,12 @@ impl VariableFlowTracker {
     }
 
     /// Check if variable is likely global/passed between functions (reusing existing logic)
+    /// Embedded JavaScript contexts are scope chains (`global > outer > closure@4:58`);
+    /// other languages use bare function names, which never contain the separator.
+    fn is_enclosing_scope(source_function: &str, function: &str) -> bool {
+        function.strip_prefix(source_function).is_some_and(|rest| rest.starts_with(SCOPE_SEPARATOR))
+    }
+
     fn is_global_variable(var_name: &str) -> bool {
         // Simple heuristics for global variables
         var_name.to_uppercase() == var_name || // ALL_CAPS

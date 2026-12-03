@@ -38,5 +38,12 @@
     fetch("/reused").then(result => document.write(result));
     Promise.resolve("trusted").then(result => document.write(result));
 </script>
+
+<script>
+    var outerHash = location.hash;
+    document.addEventListener("DOMContentLoaded", function () {
+        document.getElementById("outer").innerHTML = outerHash;
+    });
+</script>
 </body>
 </html>

@@ -17,6 +17,7 @@ const DIRECT_OUTERHTML_LINE: usize = 33;
 const DIRECT_APPEND_LINE: usize = 34;
 const REUSED_TAINTED_LINE: usize = 38;
 const REUSED_TRUSTED_LINE: usize = 39;
+const OUTER_SCOPE_SINK_LINE: usize = 45;
 
 fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/test_files/html")
@@ -81,8 +82,8 @@ fn embedded_js_dom_xss_reports_precise_url_and_remote_flows() {
         .collect::<Vec<_>>();
     assert_eq!(
         precise.len(),
-        6,
-        "expected URL, remote, direct-assignment, and reused-callback flows: {findings:#?}"
+        7,
+        "expected URL, remote, direct-assignment, reused-callback, and outer-scope flows: {findings:#?}"
     );
 
     let url_flow = precise
@@ -145,6 +146,16 @@ fn embedded_js_dom_xss_scopes_reused_callback_parameters() {
         vulnerable_taint_flows_at(findings, REUSED_TRUSTED_LINE),
         0,
         "trusted callback reusing the parameter name must stay clean: {findings:#?}"
+    );
+}
+
+#[test]
+fn embedded_js_dom_xss_sees_outer_scope_taint_inside_callbacks() {
+    let findings = scan_html_fixtures();
+    assert_eq!(
+        vulnerable_taint_flows_at(findings, OUTER_SCOPE_SINK_LINE),
+        1,
+        "top-level taint should reach the callback sink: {findings:#?}"
     );
 }
 
