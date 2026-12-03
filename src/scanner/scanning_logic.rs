@@ -1147,14 +1147,29 @@ impl ScanningLogic {
         );
         flow_tracker.record_taint_propagation(&target_var, &dependent_vars);
 
-        // A direct source match on the target (recorded by track_assignment_source) is
-        // more precise than inherited taint; don't clobber it with a dependency's info.
-        if flow_tracker.is_variable_tainted(&target_var, func_name).is_some() {
+        Self::inherit_dependency_taint(
+            flow_tracker,
+            &target_var,
+            &dependent_vars,
+            func_name,
+            node_text,
+        );
+    }
+
+    /// Taint `target_var` from its first tainted dependency, keeping the dependency's
+    /// source and recording the propagating statement. A target that already has its own
+    /// taint record (a direct source match) keeps it: that attribution is more precise.
+    fn inherit_dependency_taint(
+        flow_tracker: &mut VariableFlowTracker,
+        target_var: &str,
+        dependent_vars: &[String],
+        func_name: &str,
+        node_text: &str,
+    ) {
+        if flow_tracker.is_variable_tainted(target_var, func_name).is_some() {
             return;
         }
-
-        // Check if any dependent variables are tainted and propagate to target
-        for dep_var in &dependent_vars {
+        for dep_var in dependent_vars {
             if let Some(taint_info) = flow_tracker.is_variable_tainted(dep_var, func_name).cloned()
             {
                 log::debug!(
@@ -1163,10 +1178,14 @@ impl ScanningLogic {
                     target_var,
                     taint_info.source_pattern
                 );
-
-                // Mark target variable as tainted (inheriting from the dependent variable)
-                flow_tracker.record_tainted_variable(target_var.clone(), taint_info);
-                break; // Only need one tainted dependency to taint the target
+                flow_tracker.record_tainted_variable(
+                    target_var.to_string(),
+                    TaintVariableInfo {
+                        assignment_code: format!("Propagated from {} via: {}", dep_var, node_text),
+                        ..taint_info
+                    },
+                );
+                return;
             }
         }
     }
@@ -2211,24 +2230,13 @@ impl ScanningLogic {
             return;
         };
         flow_tracker.record_taint_propagation(&target_var, &dependent_vars);
-
-        // Check if any dependent variables are tainted and propagate to target
-        for dep_var in &dependent_vars {
-            if let Some(taint_info) = flow_tracker.is_variable_tainted(dep_var, func_name).cloned()
-            {
-                // Mark target variable as tainted (inheriting from the dependent variable)
-                flow_tracker.record_tainted_variable(
-                    target_var.to_string(),
-                    TaintVariableInfo {
-                        source_line: taint_info.source_line,
-                        source_pattern: taint_info.source_pattern.clone(),
-                        source_function: taint_info.source_function.clone(),
-                        assignment_code: format!("Propagated from {} via: {}", dep_var, node_text),
-                    },
-                );
-                break; // Only need one tainted dependency to taint the target
-            }
-        }
+        ScanningLogic::inherit_dependency_taint(
+            flow_tracker,
+            &target_var,
+            &dependent_vars,
+            func_name,
+            node_text,
+        );
     }
 
     /// Phase 1 per-node step: build enhanced-search taint context (assignment sources and

@@ -107,7 +107,6 @@ fn embedded_js_dom_xss_reports_precise_url_and_remote_flows() {
     let remote_sink = remote_flow.sink_info.as_ref().expect("remote sink evidence");
     assert_eq!(remote_source.source_type, "fetch(*).then");
     assert!(remote_source.location.ends_with(&format!(":{REMOTE_SOURCE_LINE}")));
-    assert!(remote_source.context.contains("fetch("));
     assert!(remote_sink.location.ends_with(&format!(":{REMOTE_SINK_LINE}")));
     assert!(remote_source.location.contains("embedded_dom_xss_vulnerable.html"));
     assert!(remote_sink.location.contains("embedded_dom_xss_vulnerable.html"));
@@ -157,6 +156,33 @@ fn embedded_js_dom_xss_sees_outer_scope_taint_inside_callbacks() {
         1,
         "top-level taint should reach the callback sink: {findings:#?}"
     );
+}
+
+fn attribution_source_at(line: usize) -> &'static sighthound::models::SourceInfo {
+    let findings = scan_html_fixtures();
+    findings
+        .iter()
+        .find(|finding| {
+            finding.file.ends_with("embedded_dom_xss_attribution.html")
+                && finding.line == line
+                && finding.has_tag("taint_analysis")
+        })
+        .and_then(|finding| finding.source_info.as_ref())
+        .unwrap_or_else(|| panic!("expected a taint flow at line {line}: {findings:#?}"))
+}
+
+#[test]
+fn embedded_js_dom_xss_keeps_direct_source_over_propagated_taint() {
+    let source = attribution_source_at(7);
+    assert_eq!(source.source_type, "params.get(");
+    assert_eq!(source.context, "userInput = params.get('q')");
+}
+
+#[test]
+fn embedded_js_dom_xss_records_the_propagating_assignment() {
+    let source = attribution_source_at(10);
+    assert_eq!(source.source_type, "location.hash");
+    assert_eq!(source.context, "Propagated from hash via: copied = hash");
 }
 
 #[test]
