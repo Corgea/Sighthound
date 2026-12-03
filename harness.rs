@@ -466,11 +466,13 @@ fn cmd_post_edit() {
     run("Format", &["cargo", "fmt"], Some(&RunOpts { no_exit: true, ..RunOpts::default() }));
 }
 
+// Runs after every agent turn, so it must stay cheap: CRAP reuses an existing LCOV and
+// skips when it is stale; `ci` is where coverage gets rebuilt.
 fn cmd_stop_hook() {
     println!("\n=== Stop Hook Checks ===\n");
     cmd_post_edit();
     complexity_gate(true);
-    cmd_crap();
+    crap_gate(false);
 }
 
 /// Run Gherkin/BDD acceptance scenarios via cucumber.
@@ -682,6 +684,10 @@ fn complexity_gate(advisory: bool) {
 /// runs where `src/` is newer than the existing LCOV) trigger a full test
 /// re-execution to avoid scoring against stale coverage.
 fn cmd_crap() {
+    crap_gate(true);
+}
+
+fn crap_gate(regenerate: bool) {
     let max_crap: f64 = arg_value("--max").and_then(|v| v.parse::<f64>().ok()).unwrap_or(30.0);
     let enforce = arg_flag("--enforce");
 
@@ -692,6 +698,13 @@ fn cmd_crap() {
 
     let lcov_path = root().join("target").join("llvm-cov").join("lcov.info");
     if !lcov_path.exists() || !lcov_is_fresh(&lcov_path, &["src", "tests"]) {
+        if !regenerate {
+            println!(
+                "  {DIM}\u{2298} CRAP skipped (coverage stale \u{2014} run \
+                 `cargo harness ci`){RESET}"
+            );
+            return;
+        }
         if let Some(parent) = lcov_path.parent()
             && let Err(e) = fs::create_dir_all(parent)
         {

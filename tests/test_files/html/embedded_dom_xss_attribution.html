@@ -1,0 +1,13 @@
+<!doctype html>
+<html>
+<body>
+<script>
+    const params = new URLSearchParams(window.location.search);
+    const userInput = params.get('q');
+    document.getElementById('direct').innerHTML = userInput;
+    const hash = location.hash;
+    const copied = hash;
+    document.getElementById('copied').innerHTML = copied;
+</script>
+</body>
+</html>

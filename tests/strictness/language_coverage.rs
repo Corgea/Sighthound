@@ -375,13 +375,9 @@ fn sql_explicit_taint_analysis_returns_empty_findings_without_taint_rules() {
     );
 }
 
-/// A language whose rule pack ships search rules but no `mode = "taint"` rules must not
-/// abort the scan. Scanning a SINGLE FILE is load-bearing: a directory scan merges in
-/// python/javascript taint rules, the zero-taint-rule guard never fires, and the test
-/// passes with or without the fix.
 #[cfg(feature = "html")]
 #[test]
-fn html_only_single_file_scan_succeeds_without_taint_rules() {
+fn html_only_single_file_scan_runs_embedded_dom_xss_taint() {
     let staging = stage_dir();
     let file = write_staged_file(
         staging.path(),
@@ -390,12 +386,19 @@ fn html_only_single_file_scan_succeeds_without_taint_rules() {
     );
     let path = file.to_str().unwrap();
 
-    assert_taint_skip_contract(path);
+    run_json_scan_ok(&[path, "--output-format", "json"]);
+    let text = run_cli_raw(&[path]);
+    let stderr = String::from_utf8_lossy(&text.stderr);
+    assert_eq!(text.status.code(), Some(0), "{path}: text scan should exit 0, stderr: {stderr}");
+    assert!(!stderr.contains("skipping taint analysis"), "{path}: unexpected skip: {stderr}");
 
-    // Locked decision Q2: the explicit --taint-analysis path degrades the same way.
     run_json_scan_ok(&[path, "--taint-analysis", "--output-format", "json"]);
 }
 
+/// A language whose rule pack ships search rules but no `mode = "taint"` rules must not
+/// abort the scan. Scanning a SINGLE FILE is load-bearing: a directory scan merges in
+/// python/javascript taint rules, the zero-taint-rule guard never fires, and the test
+/// passes with or without the fix.
 #[cfg(feature = "objectscript")]
 #[test]
 fn objectscript_only_single_file_scan_succeeds_without_taint_rules() {
