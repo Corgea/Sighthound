@@ -12,6 +12,7 @@ const REMOTE_SOURCE_LINE: usize = 17;
 const REMOTE_SINK_LINE: usize = 25;
 const OVERLAP_LINE: usize = 6;
 const FALLBACK_LINE: usize = 11;
+const MARKUP_FALLBACK_LINE: usize = 13;
 const DIRECT_INNERHTML_LINE: usize = 32;
 const DIRECT_OUTERHTML_LINE: usize = 33;
 const DIRECT_APPEND_LINE: usize = 34;
@@ -233,8 +234,8 @@ fn embedded_js_dom_xss_search_only_filters_ineligible_scripts() {
     kept_fallback_lines.sort_unstable();
     assert_eq!(
         kept_fallback_lines,
-        vec![OVERLAP_LINE, FALLBACK_LINE],
-        "fallbacks inside executable scripts must survive the search-only scan"
+        vec![OVERLAP_LINE, FALLBACK_LINE, MARKUP_FALLBACK_LINE],
+        "fallbacks inside executable scripts and outside any script must survive the search-only scan"
     );
 }
 

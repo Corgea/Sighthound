@@ -10,5 +10,6 @@
     const localOnly = trustedTemplateValue;
     document.getElementById("fallback").innerHTML = `<p>${localOnly}</p>`;
 </script>
+<button onclick="document.getElementById('fallback').innerHTML = `<p>${location.hash}</p>`">Show</button>
 </body>
 </html>
