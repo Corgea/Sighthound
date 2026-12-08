@@ -19,6 +19,15 @@
 </script>
 
 <script>
+    const written = document.getElementById("written");
+    written.innerHTML = DOMPurify.sanitize(location.hash);
+    document.write(written.title);
+    document.write(labels.get("location.hash"));
+    const entry = location.hash;
+    document.write(items.map(entry => "fixed").join(""));
+</script>
+
+<script>
     const unusedSource = location.hash;
     const fixedValue = "trusted";
     document.getElementById("unrelated").innerHTML = fixedValue;

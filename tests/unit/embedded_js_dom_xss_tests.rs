@@ -67,8 +67,8 @@ fn embedded_js_dom_xss_reports_precise_flows() {
     lines.sort_unstable();
     assert_eq!(
         lines,
-        [URL_SINK_LINE, REMOTE_SINK_LINE, 32, 33, 34, 38, 45, 49, 50],
-        "URL, remote, direct-assignment, fetch-callback, outer-scope, cross-script and direct-argument flows; \
+        [URL_SINK_LINE, REMOTE_SINK_LINE, 32, 33, 34, 38, 45, 49, 50, 51, 52],
+        "URL, remote, direct-assignment, fetch-callback, outer-scope, cross-script, direct-argument, sink-named-string and `this.value` flows; \
          the trusted callback reusing a parameter name on line 39 stays clean"
     );
 
@@ -192,6 +192,7 @@ fn embedded_js_dom_xss_prefers_taint_and_retains_unmatched_fallback() {
     assert!(fallback[0].has_tag("html-inline-dom-xss-001"));
 }
 
+#[cfg(all(feature = "typescript", feature = "tsx"))]
 #[test]
 fn explicit_typescript_taint_scan_keeps_dom_xss_rule() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -213,6 +214,7 @@ fn explicit_typescript_taint_scan_keeps_dom_xss_rule() {
     );
 }
 
+#[cfg(feature = "html")]
 #[test]
 fn embedded_scan_honours_rule_path_exclusions() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -225,7 +227,9 @@ fn embedded_scan_honours_rule_path_exclusions() {
         .expect("write page.html");
     }
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_sighthound"))
-        .args([dir.path().to_str().expect("UTF-8 path"), "--use-file-rules", "--taint-analysis"])
+        .current_dir(dir.path())
+        .args([".", "--use-file-rules", "--taint-analysis"])
+        .args(["--rules-dir", concat!(env!("CARGO_MANIFEST_DIR"), "/rules")])
         .args(["--output-format", "json"])
         .output()
         .expect("run sighthound");
@@ -236,6 +240,5 @@ fn embedded_scan_honours_rule_path_exclusions() {
         .iter()
         .filter_map(|finding| finding["file"].as_str())
         .collect::<Vec<_>>();
-    assert!(files.iter().any(|file| file.ends_with("app/page.html")), "{files:?}");
-    assert!(!files.iter().any(|file| file.contains("/cypress/")), "{files:?}");
+    assert_eq!(files, ["./app/page.html"]);
 }

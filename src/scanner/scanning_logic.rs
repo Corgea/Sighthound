@@ -1114,9 +1114,6 @@ impl ScanningLogic {
             return;
         }
         let propagation = if ctx.is_embedded_javascript {
-            if ctx.rule_deduplicator.matches_sink_pattern(node_text).is_some() {
-                return;
-            }
             Self::embedded_javascript_propagation(node, ctx.source)
         } else {
             Self::detect_taint_propagation(node_text)
@@ -1156,6 +1153,13 @@ impl ScanningLogic {
             }
             _ => (node.child_by_field_name("left")?, node.child_by_field_name("right")?),
         };
+        let target = match target.kind() {
+            "member_expression" => target.child_by_field_name("object")?,
+            _ => target,
+        };
+        if target.kind() != "identifier" {
+            return None;
+        }
         let target_var = TaintExpressionUtils::normalize_variable(&crate::parser::get_node_text(
             &target, source,
         ));
@@ -1167,17 +1171,41 @@ impl ScanningLogic {
 
     fn javascript_identifiers(node: tree_sitter::Node, source: &[u8]) -> Vec<String> {
         let mut identifiers = Vec::new();
-        let mut pending = vec![node];
-        while let Some(current) = pending.pop() {
-            if matches!(current.kind(), "identifier" | "shorthand_property_identifier") {
-                identifiers.push(crate::parser::get_node_text(&current, source));
+        if matches!(node.kind(), "identifier" | "shorthand_property_identifier") {
+            identifiers.push(crate::parser::get_node_text(&node, source));
+        } else if matches!(node.kind(), "arrow_function" | "function_expression" | "function") {
+            let parameters = node
+                .child_by_field_name("parameters")
+                .or_else(|| node.child_by_field_name("parameter"))
+                .map(|parameters| Self::javascript_identifiers(parameters, source))
+                .unwrap_or_default();
+            if let Some(body) = node.child_by_field_name("body") {
+                identifiers = Self::javascript_identifiers(body, source);
+                identifiers.retain(|identifier| !parameters.contains(identifier));
             }
-            let mut cursor = current.walk();
-            pending.extend(current.named_children(&mut cursor));
+        } else {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                identifiers.extend(Self::javascript_identifiers(child, source));
+            }
         }
         identifiers.sort();
         identifiers.dedup();
         identifiers
+    }
+
+    fn javascript_code_text(node: tree_sitter::Node, source: &[u8]) -> String {
+        let start = node.start_byte();
+        let mut code = source[start..node.end_byte()].to_vec();
+        let mut pending = vec![node];
+        while let Some(current) = pending.pop() {
+            if matches!(current.kind(), "string_fragment" | "escape_sequence") {
+                code[current.start_byte() - start..current.end_byte() - start].fill(b' ');
+            }
+            let mut cursor = current.walk();
+            pending.extend(current.named_children(&mut cursor));
+        }
+        String::from_utf8_lossy(&code).into_owned()
     }
 
     fn inherit_dependency_taint(
@@ -1252,6 +1280,14 @@ impl ScanningLogic {
                 node.kind(),
                 "assignment_expression" | "augmented_assignment_expression" | "variable_declarator"
             )
+        {
+            return;
+        }
+        if ctx.is_embedded_javascript
+            && node
+                .child_by_field_name("left")
+                .map(|target| crate::parser::get_node_text(&target, ctx.source))
+                .is_some_and(|target| ctx.rule_deduplicator.matches_sink_pattern(&target).is_some())
         {
             return;
         }
@@ -1413,19 +1449,25 @@ impl ScanningLogic {
         used_variables: &[String],
         findings: &mut Vec<crate::models::Finding>,
     ) {
-        let is_assignment = ctx.is_embedded_javascript
-            && matches!(node.kind(), "assignment_expression" | "augmented_assignment_expression");
-        if used_variables.is_empty()
-            || !(Self::is_actionable_sink_node(node.kind()) || is_assignment)
+        let embedded_value = ctx
+            .is_embedded_javascript
+            .then(|| {
+                node.child_by_field_name("right").or_else(|| node.child_by_field_name("arguments"))
+            })
+            .flatten();
+        if !ctx.is_embedded_javascript
+            && (used_variables.is_empty() || !Self::is_actionable_sink_node(node.kind()))
         {
             return;
         }
-        let assigned_value = is_assignment
-            .then(|| node.child_by_field_name("right"))
-            .flatten()
-            .map(|value| crate::parser::get_node_text_slice(&value, ctx.source));
-        let source_text = assigned_value.unwrap_or(site.node_text);
-        let Some(source_pattern) = ctx.rule_deduplicator.matches_source_pattern(source_text) else {
+        let Some(source_text) = embedded_value
+            .map(|value| Self::javascript_code_text(value, ctx.source))
+            .or_else(|| (!ctx.is_embedded_javascript).then(|| site.node_text.to_string()))
+        else {
+            return;
+        };
+        let Some(source_pattern) = ctx.rule_deduplicator.matches_source_pattern(&source_text)
+        else {
             return;
         };
         if ctx.is_embedded_javascript && source_pattern == site.sink_pattern {
