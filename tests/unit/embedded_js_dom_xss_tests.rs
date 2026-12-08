@@ -67,8 +67,8 @@ fn embedded_js_dom_xss_reports_precise_flows() {
     lines.sort_unstable();
     assert_eq!(
         lines,
-        [URL_SINK_LINE, REMOTE_SINK_LINE, 32, 33, 34, 38, 45, 49, 50, 51, 52],
-        "URL, remote, direct-assignment, fetch-callback, outer-scope, cross-script, direct-argument, sink-named-string and `this.value` flows; \
+        [URL_SINK_LINE, REMOTE_SINK_LINE, 32, 33, 34, 38, 45, 49, 50, 51, 52, 54, 55, 56, 57],
+        "URL, remote, direct-assignment, fetch-callback, outer-scope, cross-script, direct-argument, sink-named-string, `this.value`, indexed and nested-property, selector and default-parameter flows; \
          the trusted callback reusing a parameter name on line 39 stays clean"
     );
 

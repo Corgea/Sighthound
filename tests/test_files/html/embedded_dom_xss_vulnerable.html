@@ -50,5 +50,10 @@
 <script>document.write(location.hash);</script>
 <script>var labelled = location.hash; var aliasText = labelled + " (document.write)"; document.write(aliasText);</script>
 <script>function onEdit() { document.getElementById("edit").innerHTML = this.value; }</script>
+<script>var pieces = []; pieces[0] = location.hash; var meta = {}; meta.info.label = pieces[0];</script>
+<script>document.write(pieces[0]);</script>
+<script>document.write(meta.info.label);</script>
+<script>document.write(document.querySelector('input').value);</script>
+<script>var defaulted = location.hash; document.write(((value = defaulted) => value)());</script>
 </body>
 </html>

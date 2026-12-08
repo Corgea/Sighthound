@@ -25,6 +25,9 @@
     document.write(labels.get("location.hash"));
     const entry = location.hash;
     document.write(items.map(entry => "fixed").join(""));
+    document.write(items.map(({ entry }) => entry).join(""));
+    document.write(/* location.hash */ "fixed");
+    document.write(/location.hash/.source);
 </script>
 
 <script>
