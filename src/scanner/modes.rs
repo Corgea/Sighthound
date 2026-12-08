@@ -537,8 +537,8 @@ fn print_taint_analysis_summary(
     context.print_performance_summary(taint_rules_count, scan_duration);
 
     if !taint_findings.is_empty() {
-        let same_file_count = taint_findings.iter().filter(|f| f.has_tag("same_file")).count();
-        let cross_file_count = taint_findings.len() - same_file_count;
+        let cross_file_count = taint_findings.iter().filter(|f| f.has_tag("cross_file")).count();
+        let same_file_count = taint_findings.len() - cross_file_count;
 
         crate::ui::note(&format!(
             "{} taint flows ({} same-file, {} cross-file)",

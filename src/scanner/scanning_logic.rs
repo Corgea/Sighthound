@@ -1114,6 +1114,9 @@ impl ScanningLogic {
             return;
         }
         let propagation = if ctx.is_embedded_javascript {
+            if ctx.rule_deduplicator.matches_sink_pattern(node_text).is_some() {
+                return;
+            }
             Self::embedded_javascript_propagation(node, ctx.source)
         } else {
             Self::detect_taint_propagation(node_text)
@@ -1128,6 +1131,11 @@ impl ScanningLogic {
             node_text
         );
         flow_tracker.record_taint_propagation(&target_var, &dependent_vars);
+        if ctx.is_embedded_javascript
+            && flow_tracker.is_variable_tainted(&target_var, func_name).is_some()
+        {
+            return;
+        }
 
         Self::inherit_dependency_taint(
             flow_tracker,
@@ -1151,20 +1159,25 @@ impl ScanningLogic {
         let target_var = TaintExpressionUtils::normalize_variable(&crate::parser::get_node_text(
             &target, source,
         ));
-        let mut dependent_vars = Vec::new();
-        let mut pending = vec![value];
+        let mut dependent_vars = Self::javascript_identifiers(value, source);
+        dependent_vars.retain(|var| var != &target_var);
+        (!target_var.is_empty() && !dependent_vars.is_empty())
+            .then_some((target_var, dependent_vars))
+    }
+
+    fn javascript_identifiers(node: tree_sitter::Node, source: &[u8]) -> Vec<String> {
+        let mut identifiers = Vec::new();
+        let mut pending = vec![node];
         while let Some(current) = pending.pop() {
             if matches!(current.kind(), "identifier" | "shorthand_property_identifier") {
-                dependent_vars.push(crate::parser::get_node_text(&current, source));
+                identifiers.push(crate::parser::get_node_text(&current, source));
             }
             let mut cursor = current.walk();
             pending.extend(current.named_children(&mut cursor));
         }
-        dependent_vars.retain(|var| var != &target_var);
-        dependent_vars.sort();
-        dependent_vars.dedup();
-        (!target_var.is_empty() && !dependent_vars.is_empty())
-            .then_some((target_var, dependent_vars))
+        identifiers.sort();
+        identifiers.dedup();
+        identifiers
     }
 
     fn inherit_dependency_taint(
@@ -1174,9 +1187,6 @@ impl ScanningLogic {
         func_name: &str,
         node_text: &str,
     ) {
-        if flow_tracker.is_variable_tainted(target_var, func_name).is_some() {
-            return;
-        }
         for dep_var in dependent_vars {
             if let Some(taint_info) = flow_tracker.is_variable_tainted(dep_var, func_name).cloned()
             {
@@ -1370,7 +1380,18 @@ impl ScanningLogic {
 
     /// Extract the variables referenced in a sink expression: PHP-specific `$var` extraction
     /// for PHP, the generic extractor otherwise. Deduplicated and sorted.
-    fn extract_sink_variables(node_text: &str, ctx: &TaintScanContext) -> Vec<String> {
+    fn extract_sink_variables(
+        node: &tree_sitter::Node,
+        node_text: &str,
+        ctx: &TaintScanContext,
+    ) -> Vec<String> {
+        if ctx.is_embedded_javascript {
+            return node
+                .child_by_field_name("right")
+                .or_else(|| node.child_by_field_name("arguments"))
+                .map(|value| Self::javascript_identifiers(value, ctx.source))
+                .unwrap_or_default();
+        }
         let mut used_variables = if ctx.language_support.name() == "php" {
             TaintExpressionUtils::extract_php_variables(node_text)
         } else {
@@ -1564,7 +1585,7 @@ impl ScanningLogic {
             line
         );
         // Extract ALL variables used in this sink (enhanced extraction)
-        let used_variables = Self::extract_sink_variables(&node_text, ctx);
+        let used_variables = Self::extract_sink_variables(node, &node_text, ctx);
         log::debug!("[SINK_ANALYSIS] Extracted variables from sink: {:?}", used_variables);
 
         let site = SinkSite {
@@ -1643,11 +1664,14 @@ impl ScanningLogic {
         let applicable_rules: Vec<&crate::rules::UnifiedRule> = taint_rules
             .iter()
             .filter(|rule| {
-                is_embedded_javascript
-                    || crate::scanner::utils::rule_applies_to_file(
-                        rule.file_types.as_ref(),
-                        filepath,
-                    )
+                let file_types = rule.file_types.clone().map(|file_types| {
+                    if is_embedded_javascript {
+                        crate::models::FileTypes { extensions: None, ..file_types }
+                    } else {
+                        file_types
+                    }
+                });
+                crate::scanner::utils::rule_applies_to_file(file_types.as_ref(), filepath)
             })
             .copied()
             .collect();
