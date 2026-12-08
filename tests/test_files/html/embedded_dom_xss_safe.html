@@ -28,6 +28,8 @@
     document.write(items.map(({ entry }) => entry).join(""));
     document.write(/* location.hash */ "fixed");
     document.write(/location.hash/.source);
+    document.write("document.querySelector('input').value");
+    document.write(((entry, copy = entry) => copy)("fixed"));
 </script>
 
 <script>

@@ -1172,7 +1172,7 @@ impl ScanningLogic {
     /// Names an expression reads, leaving out names bound by nested function parameters.
     fn javascript_identifiers(node: tree_sitter::Node, source: &[u8]) -> Vec<String> {
         let mut identifiers = Vec::new();
-        Self::collect_javascript_reads(node, source, &[], &mut identifiers);
+        Self::collect_javascript_reads(node, source, &mut Vec::new(), &mut identifiers);
         identifiers.sort();
         identifiers.dedup();
         identifiers
@@ -1181,7 +1181,7 @@ impl ScanningLogic {
     fn collect_javascript_reads(
         node: tree_sitter::Node,
         source: &[u8],
-        bound: &[String],
+        bound: &mut Vec<String>,
         reads: &mut Vec<String>,
     ) {
         match node.kind() {
@@ -1192,16 +1192,18 @@ impl ScanningLogic {
                 }
             }
             "arrow_function" | "function_expression" | "function" => {
-                let mut scope = bound.to_vec();
-                if let Some(parameters) = node
+                let outer_len = bound.len();
+                let parameters = node
                     .child_by_field_name("parameters")
-                    .or_else(|| node.child_by_field_name("parameter"))
-                {
-                    Self::collect_javascript_bindings(parameters, source, bound, &mut scope, reads);
+                    .or_else(|| node.child_by_field_name("parameter"));
+                if let Some(parameters) = parameters {
+                    Self::collect_javascript_bindings(parameters, source, bound);
+                    Self::collect_javascript_parameter_reads(parameters, source, bound, reads);
                 }
                 if let Some(body) = node.child_by_field_name("body") {
-                    Self::collect_javascript_reads(body, source, &scope, reads);
+                    Self::collect_javascript_reads(body, source, bound, reads);
                 }
+                bound.truncate(outer_len);
             }
             _ => {
                 let mut cursor = node.walk();
@@ -1212,52 +1214,77 @@ impl ScanningLogic {
         }
     }
 
-    /// Add the names a parameter list binds to `scope`; defaults and computed keys are reads.
     fn collect_javascript_bindings(
         node: tree_sitter::Node,
         source: &[u8],
-        outer: &[String],
-        scope: &mut Vec<String>,
-        reads: &mut Vec<String>,
+        bound: &mut Vec<String>,
     ) {
-        let (binding, read) = match node.kind() {
+        let target = match node.kind() {
             "identifier" | "shorthand_property_identifier_pattern" => {
-                scope.push(crate::parser::get_node_text(&node, source));
+                bound.push(crate::parser::get_node_text(&node, source));
                 return;
             }
-            "assignment_pattern" => {
-                (node.child_by_field_name("left"), node.child_by_field_name("right"))
-            }
-            "pair_pattern" => (
-                node.child_by_field_name("value"),
-                node.child_by_field_name("key")
-                    .filter(|key| key.kind() == "computed_property_name"),
-            ),
+            "assignment_pattern" | "object_assignment_pattern" => node.child_by_field_name("left"),
+            "pair_pattern" => node.child_by_field_name("value"),
             _ => {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
-                    Self::collect_javascript_bindings(child, source, outer, scope, reads);
+                    Self::collect_javascript_bindings(child, source, bound);
                 }
                 return;
             }
         };
-        if let Some(read) = read {
-            Self::collect_javascript_reads(read, source, outer, reads);
-        }
-        if let Some(binding) = binding {
-            Self::collect_javascript_bindings(binding, source, outer, scope, reads);
+        if let Some(target) = target {
+            Self::collect_javascript_bindings(target, source, bound);
         }
     }
 
-    fn javascript_code_text(node: tree_sitter::Node, source: &[u8]) -> String {
+    /// Defaults and computed keys in a parameter list are reads in the parameters' scope.
+    fn collect_javascript_parameter_reads(
+        node: tree_sitter::Node,
+        source: &[u8],
+        bound: &mut Vec<String>,
+        reads: &mut Vec<String>,
+    ) {
+        match node.kind() {
+            "assignment_pattern" | "object_assignment_pattern" => {
+                if let Some(value) = node.child_by_field_name("right") {
+                    Self::collect_javascript_reads(value, source, bound, reads);
+                }
+            }
+            "computed_property_name" => Self::collect_javascript_reads(node, source, bound, reads),
+            _ => {
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    Self::collect_javascript_parameter_reads(child, source, bound, reads);
+                }
+            }
+        }
+    }
+
+    /// `node`'s code with comments, regex bodies and string contents blanked; strings passed
+    /// to a nested call stay when `keep_call_operands` is set.
+    fn javascript_code_text(
+        node: tree_sitter::Node,
+        source: &[u8],
+        keep_call_operands: bool,
+    ) -> String {
         let start = node.start_byte();
         let mut code = source[start..node.end_byte()].to_vec();
         let mut pending = vec![node];
         while let Some(current) = pending.pop() {
-            if matches!(
-                current.kind(),
-                "string_fragment" | "escape_sequence" | "comment" | "regex_pattern"
-            ) {
+            let nested_call_operand = current
+                .parent()
+                .and_then(|string| string.parent())
+                .is_some_and(|arguments| arguments.kind() == "arguments" && arguments != node);
+            let masked = match current.kind() {
+                "string_fragment" | "escape_sequence" => {
+                    !(keep_call_operands && nested_call_operand)
+                }
+                "comment" | "regex_pattern" => true,
+                _ => false,
+            };
+            if masked {
                 code[current.start_byte() - start..current.end_byte() - start].fill(b' ');
             }
             let mut cursor = current.walk();
@@ -1346,9 +1373,12 @@ impl ScanningLogic {
                 .child_by_field_name("left")
                 .map(|target| crate::parser::get_node_text(&target, ctx.source))
                 .is_some_and(|target| {
-                    ctx.rule_deduplicator
-                        .matches_sink_pattern(&target)
-                        .is_some_and(|sink| target.ends_with(sink.trim_start_matches("*.")))
+                    ctx.rule_deduplicator.sink_patterns.iter().any(|sink| {
+                        match sink.strip_prefix('*') {
+                            Some(suffix) => target.ends_with(suffix),
+                            None => target == *sink,
+                        }
+                    })
                 })
         {
             return;
@@ -1523,22 +1553,23 @@ impl ScanningLogic {
             return;
         }
         let Some(source_text) = embedded_value
-            .map(|value| Self::javascript_code_text(value, ctx.source))
+            .map(|value| Self::javascript_code_text(value, ctx.source, false))
             .or_else(|| (!ctx.is_embedded_javascript).then(|| site.node_text.to_string()))
         else {
             return;
         };
-        let source_pattern =
-            ctx.rule_deduplicator.matches_source_pattern(&source_text).or_else(|| {
-                embedded_value
-                    .and_then(|value| {
-                        ctx.rule_deduplicator.matches_source_pattern(
-                            crate::parser::get_node_text_slice(&value, ctx.source),
-                        )
-                    })
-                    .filter(|pattern| pattern.contains(['\'', '"']))
-            });
-        let Some(source_pattern) = source_pattern else {
+        let quoted_operand_source = || {
+            let value = embedded_value?;
+            let code = Self::javascript_code_text(value, ctx.source, true);
+            ctx.rule_deduplicator
+                .matches_source_pattern(&code)
+                .filter(|pattern| pattern.contains(['\'', '"']))
+        };
+        let Some(source_pattern) = ctx
+            .rule_deduplicator
+            .matches_source_pattern(&source_text)
+            .or_else(quoted_operand_source)
+        else {
             return;
         };
         if ctx.is_embedded_javascript && source_pattern == site.sink_pattern {
