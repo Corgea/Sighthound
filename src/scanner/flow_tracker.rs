@@ -128,8 +128,6 @@ impl VariableFlowTracker {
         }
     }
 
-    // Only embedded-JavaScript contexts are scope chains; other languages use bare
-    // function names, which never contain the separator.
     fn is_enclosing_scope(source_function: &str, function: &str) -> bool {
         function
             .strip_prefix(source_function)

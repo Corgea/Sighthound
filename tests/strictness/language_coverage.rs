@@ -395,10 +395,6 @@ fn html_only_single_file_scan_runs_embedded_dom_xss_taint() {
     run_json_scan_ok(&[path, "--taint-analysis", "--output-format", "json"]);
 }
 
-/// A language whose rule pack ships search rules but no `mode = "taint"` rules must not
-/// abort the scan. Scanning a SINGLE FILE is load-bearing: a directory scan merges in
-/// python/javascript taint rules, the zero-taint-rule guard never fires, and the test
-/// passes with or without the fix.
 #[cfg(feature = "objectscript")]
 #[test]
 fn objectscript_only_single_file_scan_succeeds_without_taint_rules() {

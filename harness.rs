@@ -466,8 +466,6 @@ fn cmd_post_edit() {
     run("Format", &["cargo", "fmt"], Some(&RunOpts { no_exit: true, ..RunOpts::default() }));
 }
 
-// Runs after every agent turn, so it must stay cheap: CRAP reuses an existing LCOV and
-// skips when it is stale; `ci` is where coverage gets rebuilt.
 fn cmd_stop_hook() {
     println!("\n=== Stop Hook Checks ===\n");
     cmd_post_edit();

@@ -1157,7 +1157,6 @@ impl ScanningLogic {
         func_name: &str,
         node_text: &str,
     ) {
-        // A target with its own direct source keeps it: that attribution is more precise.
         if flow_tracker.is_variable_tainted(target_var, func_name).is_some() {
             return;
         }
@@ -1182,8 +1181,6 @@ impl ScanningLogic {
         }
     }
 
-    // Embedded JavaScript uses a scope chain (`global > closure@4:58`) so outer-scope taint
-    // reaches nested callbacks while sibling callbacks that reuse a parameter name stay apart.
     fn taint_function_context(node: &tree_sitter::Node, ctx: &TaintScanContext) -> String {
         if !ctx.is_embedded_javascript {
             return crate::scanner::utils::AstUtils::get_function_context(node, ctx.source);
@@ -1192,8 +1189,6 @@ impl ScanningLogic {
         let mut current = Some(*node);
         while let Some(scope_node) = current {
             if crate::scanner::utils::AstUtils::is_function_node(&scope_node) {
-                // `extract_function_name` would report an arrow function's parameter as its
-                // name, so only a real `name` field counts.
                 scopes.push(match scope_node.child_by_field_name("name") {
                     Some(name) => crate::parser::get_node_text(&name, ctx.source),
                     None => {
@@ -1383,8 +1378,6 @@ impl ScanningLogic {
         {
             return;
         }
-        // Match sources against the assigned value only, so the sink's own property access
-        // (`element.innerHTML = ...`) cannot match as the source.
         let assigned_value = is_assignment
             .then(|| node.child_by_field_name("right"))
             .flatten()
@@ -1639,7 +1632,6 @@ impl ScanningLogic {
     ) -> Vec<crate::models::Finding> {
         let mut findings = Vec::new();
 
-        // Rule applicability is extension-based; findings keep the real template path.
         let applicability_path: std::borrow::Cow<str> = if is_embedded_javascript {
             format!("{filepath}.embedded.js").into()
         } else {
@@ -2009,8 +2001,6 @@ impl ScanningLogic {
             && !node_text.contains("__all__")
     }
 
-    /// Whether `node` should be collected by [`Self::collect_all_relevant_nodes`], based on its
-    /// kind, embedded-JavaScript mode, and whether its text looks like real code.
     fn should_collect_node(
         node: tree_sitter::Node,
         source: Option<&[u8]>,

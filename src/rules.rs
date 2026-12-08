@@ -214,7 +214,6 @@ impl Rules {
         Ok(merged)
     }
 
-    // Loaded both for JavaScript and for HTML embedded-script scanning.
     pub fn dedupe_frontend_dom_xss_rule(&mut self) {
         let mut seen = false;
         self.rules.retain(|rule| {
