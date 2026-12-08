@@ -31,15 +31,9 @@ impl LanguageParser {
         self.parser.parse(source, None).context("Failed to parse file")
     }
 
-    pub fn parse_with_included_ranges(
-        &mut self,
-        source: &[u8],
-        ranges: &[tree_sitter::Range],
-    ) -> Result<Tree> {
-        self.parser.set_included_ranges(ranges).context("Failed to set included ranges")?;
-        let result = self.parser.parse(source, None).context("Failed to parse included ranges");
-        self.parser.set_included_ranges(&[]).context("Failed to reset included ranges")?;
-        result
+    pub fn parse_range(&mut self, source: &[u8], range: tree_sitter::Range) -> Result<Tree> {
+        self.parser.set_included_ranges(&[range]).context("Failed to set included range")?;
+        self.parser.parse(source, None).context("Failed to parse included range")
     }
 
     pub fn file_extension(&self) -> &str {

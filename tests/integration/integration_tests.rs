@@ -9,12 +9,6 @@ use tempfile::NamedTempFile;
 mod integration_tests {
     use super::*;
 
-    fn sighthound_binary() -> std::path::PathBuf {
-        std::env::var_os("CARGO_BIN_EXE_sighthound")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from("target/debug/sighthound"))
-    }
-
     fn create_test_python_file(content: &str) -> NamedTempFile {
         let mut temp_file = NamedTempFile::with_suffix(".py").expect("Failed to create temp file");
         write!(temp_file, "{}", content).expect("Failed to write to temp file");
@@ -486,7 +480,11 @@ def malicious_functions():
 
     #[test]
     fn test_cli_exit_code_gating() {
-        let bin_path = sighthound_binary();
+        let bin_path = if let Ok(path) = std::env::var("CARGO_BIN_EXE_sighthound") {
+            std::path::PathBuf::from(path)
+        } else {
+            std::path::PathBuf::from("target/debug/sighthound")
+        };
 
         if !bin_path.exists() {
             return;
@@ -580,7 +578,7 @@ def run(data):
     fn embedded_dom_xss_default_mode_prefers_precise_finding() {
         let fixture_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/test_files/html/embedded_dom_xss_fallback.html");
-        let output = std::process::Command::new(sighthound_binary())
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_sighthound"))
             .args([
                 fixture_path.to_str().expect("UTF-8 fixture path"),
                 "html",
