@@ -59,8 +59,7 @@ rather than against parsed statements.
   `file_types` include those extensions.
 - The bundled SQL pack is pattern-only and ships no `mode: "taint"` rules. Default combined mode
   keeps the search findings, while explicit `--taint-analysis` succeeds with no findings. Text
-  output warns that taint analysis was skipped. The `.html` and ObjectScript packs behave the
-  same way.
+  output warns that taint analysis was skipped. The ObjectScript pack behaves the same way.
 - Files under `tests/`, `test/`, `vendor/`, `build/`, `dist/` and `target/` are skipped
   before language detection (whole-path-component match); `--include-test-fixtures` reopens
   `tests/` and `test/` only.

@@ -122,6 +122,12 @@ fn load_rules(cli: &Cli, context: &ScanContext) -> Result<Rules> {
                     all_rules.push(rules);
                 }
 
+                if let Some(dom_xss_rules) =
+                    load_file_dom_xss_taint_rule(language, base_rules_dir, pattern_type)
+                {
+                    all_rules.push(dom_xss_rules);
+                }
+
                 // Load additional backend rules for JavaScript/TypeScript if code_type is backend or both
                 if matches!(language.as_str(), "javascript" | "tsx")
                     && let Some(code_type) = &cli.code_type
@@ -140,10 +146,33 @@ fn load_rules(cli: &Cli, context: &ScanContext) -> Result<Rules> {
                 return Err(anyhow::anyhow!("No rules found for detected languages"));
             }
 
-            Rules::merge_rules(all_rules)
+            let mut merged = Rules::merge_rules(all_rules)?;
+            merged.dedupe_frontend_dom_xss_rule();
+            Ok(merged)
         }
         _ => Err(anyhow::anyhow!("Invalid CLI configuration")),
     }
+}
+
+fn load_file_dom_xss_taint_rule(
+    language: &str,
+    base_rules_dir: &str,
+    pattern_type: &str,
+) -> Option<Rules> {
+    if language != "html" {
+        return None;
+    }
+    let javascript_rules_dir = format!("{}/javascript", base_rules_dir);
+    let rule = Rules::load_from_directory_with_exclusions(&javascript_rules_dir, pattern_type)
+        .ok()
+        .and_then(|rules| rules.frontend_dom_xss_rule_only());
+    if rule.is_none() {
+        eprintln!(
+            "Warning: canonical DOM-XSS taint rule not found in {}; embedded <script> scanning disabled",
+            javascript_rules_dir
+        );
+    }
+    rule
 }
 
 /// Load the backend-only security rules for JS/TS when `code_type` requires backend coverage.
@@ -301,6 +330,12 @@ fn load_rules_for_detected_language(cli: &Cli, language: &str) -> Result<Option<
         if let Ok(base_rules) = Rules::load_from_directory_with_exclusions(&rules_dir, pattern_type)
         {
             all_rules.push(base_rules);
+        }
+
+        if let Some(dom_xss_rules) =
+            load_file_dom_xss_taint_rule(language, base_rules_dir, pattern_type)
+        {
+            all_rules.push(dom_xss_rules);
         }
 
         // Load additional backend rules for JavaScript/TypeScript if code_type is backend or both
@@ -502,11 +537,8 @@ fn print_taint_analysis_summary(
     context.print_performance_summary(taint_rules_count, scan_duration);
 
     if !taint_findings.is_empty() {
-        let same_file_count = taint_findings
-            .iter()
-            .filter(|f| f.tags.as_ref().is_some_and(|tags| tags.contains(&"same_file".to_string())))
-            .count();
-        let cross_file_count = taint_findings.len() - same_file_count;
+        let cross_file_count = taint_findings.iter().filter(|f| f.has_tag("cross_file")).count();
+        let same_file_count = taint_findings.len() - cross_file_count;
 
         crate::ui::note(&format!(
             "{} taint flows ({} same-file, {} cross-file)",
@@ -586,12 +618,8 @@ pub fn run_taint_analysis_with_verbosity(
     }
 
     // Filter to only taint analysis findings
-    let taint_findings: Vec<Finding> = all_findings
-        .into_iter()
-        .filter(|f| {
-            f.tags.as_ref().is_some_and(|tags| tags.contains(&"taint_analysis".to_string()))
-        })
-        .collect();
+    let taint_findings: Vec<Finding> =
+        all_findings.into_iter().filter(|f| f.has_tag("taint_analysis")).collect();
 
     let scan_duration = scan_start.elapsed();
 
@@ -713,6 +741,28 @@ mod tests {
 
         let rules = load_rules(&cli, &context).expect("auto-detected rules should load");
         assert!(!rules.rules.is_empty());
+    }
+
+    #[test]
+    fn load_rules_file_mode_carries_one_excluding_dom_xss_taint_rule() {
+        let expected = Rules::load_from_directory_with_exclusions("rules/javascript", "frontend")
+            .ok()
+            .and_then(|rules| rules.frontend_dom_xss_rule_only())
+            .expect("canonical DOM-XSS taint rule");
+        for languages in [&["html"][..], &["html", "javascript"]] {
+            let mut cli = base_cli();
+            cli.use_file_rules = true;
+            cli.language = None;
+            cli.rules_path = None;
+            let rules = load_rules(&cli, &base_context(languages)).expect("file rules should load");
+            let dom_xss_rules = rules
+                .rules
+                .iter()
+                .filter(|rule| crate::rules::is_frontend_dom_xss_taint_rule(rule))
+                .map(|rule| format!("{rule:?}"))
+                .collect::<Vec<_>>();
+            assert_eq!(dom_xss_rules, [format!("{:?}", expected.rules[0])], "{languages:?}");
+        }
     }
 
     #[test]

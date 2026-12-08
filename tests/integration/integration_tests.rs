@@ -575,6 +575,46 @@ def run(data):
     }
 
     #[test]
+    fn embedded_dom_xss_default_mode_prefers_precise_finding() {
+        let fixture_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/test_files/html/embedded_dom_xss_fallback.html");
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_sighthound"))
+            .args([
+                fixture_path.to_str().expect("UTF-8 fixture path"),
+                "html",
+                "--output-format",
+                "json",
+                "--include-test-fixtures",
+            ])
+            .output()
+            .expect("failed to run sighthound");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+
+        let findings: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("valid JSON findings");
+        let overlap = findings
+            .as_array()
+            .expect("JSON findings array")
+            .iter()
+            .filter(|finding| {
+                finding["file"]
+                    .as_str()
+                    .is_some_and(|file| file.ends_with("embedded_dom_xss_fallback.html"))
+                    && finding["line"] == 6
+                    && finding["cwe_id"] == "cwe-79"
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(overlap.len(), 1, "expected one overlap result: {findings:#}");
+        assert!(overlap[0]["source_info"].is_object());
+        assert!(overlap[0]["sink_info"].is_object());
+        assert!(
+            overlap[0]["tags"]
+                .as_array()
+                .is_some_and(|tags| tags.iter().any(|tag| tag == "taint_analysis"))
+        );
+    }
+
+    #[test]
     fn html_only_default_scan_succeeds_and_flags_django_safe() {
         let bin_path = if let Ok(path) = std::env::var("CARGO_BIN_EXE_sighthound") {
             std::path::PathBuf::from(path)

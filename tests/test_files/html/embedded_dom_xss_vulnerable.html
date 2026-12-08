@@ -1,0 +1,65 @@
+<!doctype html>
+<html>
+<body>
+<script>
+    const hashParam = location.hash.split("#")[1];
+    if (hashParam !== undefined) {
+        const paramValue = decodeURIComponent(hashParam.split("=")[1]);
+        if (paramValue !== "undefined") {
+            document.write("<OPTION value=3>" + paramValue + "</OPTION>");
+        }
+    }
+</script>
+
+<script type="text/javascript">
+    let ports = [];
+    const output = document.getElementById("output");
+    fetch("/api/ports", { method: "POST" })
+        .then(function (response) {
+            return response.text();
+        })
+        .then(result => {
+            const data = JSON.parse(result);
+            ports = data.ports;
+            for (const p in data.ports) {
+                output.innerHTML += "<span>" + ports[p] + "</span><br>";
+            }
+        });
+</script>
+
+<script>
+    const element = document.getElementById("direct");
+    element.innerHTML = location.hash;
+    element.outerHTML = document.URL;
+    element.innerHTML += location.search;
+</script>
+
+<script>
+    fetch("/reused").then(result => document.write(result));
+    Promise.resolve("trusted").then(result => document.write(result));
+</script>
+
+<script>
+    var outerHash = location.hash;
+    document.addEventListener("DOMContentLoaded", function () {
+        document.getElementById("outer").innerHTML = outerHash;
+    });
+</script>
+<script>var crossScriptHash = location.hash; // analytics</script>
+<script>document.getElementById("cross").innerHTML = crossScriptHash;</script>
+<script>document.write(location.hash);</script>
+<script>var labelled = location.hash; var aliasText = labelled + " (document.write)"; document.write(aliasText);</script>
+<script>function onEdit() { document.getElementById("edit").innerHTML = this.value; }</script>
+<script>var hashPiece = location.hash; var pieces = []; pieces[0] = hashPiece; var meta = { info: {} }; meta.info.label = pieces[0];</script>
+<script>document.write(pieces[0]);</script>
+<script>document.write(meta.info.label);</script>
+<script>document.write(document.querySelector('input').value);</script>
+<script>var defaulted = location.hash; document.write(((value = defaulted) => value)());</script>
+<script>var outerLabel = location.hash; document.write((({ handler = outerLabel => outerLabel }) => outerLabel)({}));</script>
+<script>var titled = location.hash; document.body.innerHTML = titled;</script>
+<script>document.write(document.title);</script>
+<script>var srcValue = location.hash; var assets = { script: {} }; assets.script.src = srcValue;</script>
+<script>document.write(assets.title);</script>
+<script>var nestedDefault = location.hash; document.write((([value = nestedDefault] = []) => value)());</script>
+</body>
+</html>
