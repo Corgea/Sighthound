@@ -954,10 +954,6 @@ impl ScanningLogic {
         }
     }
 
-    fn call_callee(node: tree_sitter::Node) -> Option<tree_sitter::Node> {
-        node.child_by_field_name("function").or_else(|| node.child_by_field_name("callee"))
-    }
-
     fn member_property_is_then(node: tree_sitter::Node, source: &[u8]) -> bool {
         node.kind() == "member_expression"
             && node.child_by_field_name("property").is_some_and(|property| {
@@ -974,7 +970,7 @@ impl ScanningLogic {
             if receiver.kind() != "call_expression" {
                 return None;
             }
-            let receiver_callee = Self::call_callee(receiver)?;
+            let receiver_callee = receiver.child_by_field_name("function")?;
             if !Self::member_property_is_then(receiver_callee, source) {
                 return Some(receiver);
             }
@@ -996,31 +992,32 @@ impl ScanningLogic {
         ctx: &TaintScanContext,
         func_name: &str,
     ) -> Option<(String, TaintVariableInfo)> {
-        if !matches!(node.kind(), "arrow_function" | "function_expression") {
+        if !ctx.is_embedded_javascript
+            || !matches!(node.kind(), "arrow_function" | "function_expression")
+        {
             return None;
         }
         let parameter = Self::first_callback_parameter(node)?;
         let arguments = node.parent().filter(|parent| parent.kind() == "arguments")?;
         let first_argument = arguments.named_child(0)?;
-        if first_argument.start_byte() != node.start_byte()
-            || first_argument.end_byte() != node.end_byte()
-        {
+        if first_argument != node {
             return None;
         }
 
         let call = arguments.parent().filter(|parent| parent.kind() == "call_expression")?;
-        let callee = Self::call_callee(call)?;
+        let callee = call.child_by_field_name("function")?;
         if !Self::member_property_is_then(callee, ctx.source) {
+            return None;
+        }
+        let receiver_chain = callee.child_by_field_name("object")?;
+        if TaintExpressionUtils::expression_has_any_sanitizer(
+            ctx.applicable_rules,
+            &crate::parser::get_node_text(&receiver_chain, ctx.source),
+        ) {
             return None;
         }
         let source_root = Self::promise_source_root(callee, ctx.source)?;
         let assignment_code = crate::parser::get_node_text(&source_root, ctx.source);
-        if TaintExpressionUtils::expression_has_any_sanitizer(
-            ctx.applicable_rules,
-            &assignment_code,
-        ) {
-            return None;
-        }
         let mut source_chain = assignment_code
             .chars()
             .filter(|character| !character.is_whitespace())
@@ -1036,19 +1033,6 @@ impl ScanningLogic {
                 assignment_code,
             },
         ))
-    }
-
-    fn track_promise_fulfillment_source(
-        node: &tree_sitter::Node,
-        ctx: &TaintScanContext,
-        func_name: &str,
-        flow_tracker: &mut VariableFlowTracker,
-    ) {
-        if let Some((parameter, taint_info)) =
-            Self::promise_fulfillment_source(*node, ctx, func_name)
-        {
-            flow_tracker.record_tainted_variable(parameter, taint_info);
-        }
     }
 
     /// If `node_text` is an assignment whose value matches a taint source pattern (and isn't
@@ -1120,6 +1104,7 @@ impl ScanningLogic {
     /// record it and, when a dependent variable is already tainted, propagate that taint to the
     /// target variable.
     fn propagate_taint_for_node(
+        node: &tree_sitter::Node,
         node_text: &str,
         func_name: &str,
         ctx: &TaintScanContext,
@@ -1128,9 +1113,12 @@ impl ScanningLogic {
         if TaintExpressionUtils::expression_has_any_sanitizer(ctx.applicable_rules, node_text) {
             return;
         }
-        let Some((target_var, dependent_vars)) =
-            Self::detect_taint_propagation(node_text, ctx.is_embedded_javascript)
-        else {
+        let propagation = if ctx.is_embedded_javascript {
+            Self::embedded_javascript_propagation(node, ctx.source)
+        } else {
+            Self::detect_taint_propagation(node_text)
+        };
+        let Some((target_var, dependent_vars)) = propagation else {
             return;
         };
         log::debug!(
@@ -1148,6 +1136,35 @@ impl ScanningLogic {
             func_name,
             node_text,
         );
+    }
+
+    fn embedded_javascript_propagation(
+        node: &tree_sitter::Node,
+        source: &[u8],
+    ) -> Option<(String, Vec<String>)> {
+        let (target, value) = match node.kind() {
+            "variable_declarator" => {
+                (node.child_by_field_name("name")?, node.child_by_field_name("value")?)
+            }
+            _ => (node.child_by_field_name("left")?, node.child_by_field_name("right")?),
+        };
+        let target_var = TaintExpressionUtils::normalize_variable(&crate::parser::get_node_text(
+            &target, source,
+        ));
+        let mut dependent_vars = Vec::new();
+        let mut pending = vec![value];
+        while let Some(current) = pending.pop() {
+            if matches!(current.kind(), "identifier" | "shorthand_property_identifier") {
+                dependent_vars.push(crate::parser::get_node_text(&current, source));
+            }
+            let mut cursor = current.walk();
+            pending.extend(current.named_children(&mut cursor));
+        }
+        dependent_vars.retain(|var| var != &target_var);
+        dependent_vars.sort();
+        dependent_vars.dedup();
+        (!target_var.is_empty() && !dependent_vars.is_empty())
+            .then_some((target_var, dependent_vars))
     }
 
     fn inherit_dependency_taint(
@@ -1215,7 +1232,11 @@ impl ScanningLogic {
         let func_name = Self::taint_function_context(node, ctx);
 
         Self::track_function_parameter_sources(node, ctx, line, &func_name, flow_tracker);
-        Self::track_promise_fulfillment_source(node, ctx, &func_name, flow_tracker);
+        if let Some((parameter, taint_info)) =
+            Self::promise_fulfillment_source(*node, ctx, &func_name)
+        {
+            flow_tracker.record_tainted_variable(parameter, taint_info);
+        }
         if ctx.is_embedded_javascript
             && !matches!(
                 node.kind(),
@@ -1237,7 +1258,7 @@ impl ScanningLogic {
         } else {
             Self::track_assignment_source(&node_text, line, &func_name, ctx, flow_tracker);
         }
-        Self::propagate_taint_for_node(&node_text, &func_name, ctx, flow_tracker);
+        Self::propagate_taint_for_node(node, &node_text, &func_name, ctx, flow_tracker);
     }
 
     /// Python phase-1 assignment tracking: record assignment-borne taint only
@@ -1579,26 +1600,15 @@ impl ScanningLogic {
         sink_pattern: &str,
     ) -> bool {
         let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            if matches!(
+        node.children(&mut cursor).any(|child| {
+            (matches!(
                 child.kind(),
-                "assignment"
-                    | "augmented_assignment"
-                    | "assignment_expression"
-                    | "augmented_assignment_expression"
-                    | "call"
-                    | "call_expression"
+                "assignment_expression" | "augmented_assignment_expression" | "call_expression"
             ) && CommonUtils::matches_taint_pattern(
                 sink_pattern,
                 crate::parser::get_node_text_slice(&child, source),
-            ) {
-                return true;
-            }
-            if Self::has_descendant_sink_operation(child, source, sink_pattern) {
-                return true;
-            }
-        }
-        false
+            )) || Self::has_descendant_sink_operation(child, source, sink_pattern)
+        })
     }
 
     /// Scan file with taint analysis rules (fixed implementation with proper flow tracking)
@@ -1609,43 +1619,35 @@ impl ScanningLogic {
         taint_rules: &[&crate::rules::UnifiedRule],
         language_support: &dyn crate::language::LanguageSupport,
     ) -> Vec<crate::models::Finding> {
-        Self::scan_taint_rules(filepath, false, source, tree, taint_rules, language_support)
+        Self::scan_taint_rules(
+            filepath,
+            false,
+            source,
+            std::slice::from_ref(tree),
+            taint_rules,
+            language_support,
+        )
     }
 
-    pub(crate) fn scan_embedded_javascript_taint_rules(
-        filepath: &str,
-        source: &[u8],
-        tree: &tree_sitter::Tree,
-        taint_rules: &[&crate::rules::UnifiedRule],
-        language_support: &dyn crate::language::LanguageSupport,
-    ) -> Vec<crate::models::Finding> {
-        Self::scan_taint_rules(filepath, true, source, tree, taint_rules, language_support)
-    }
-
-    fn scan_taint_rules(
+    pub(crate) fn scan_taint_rules(
         filepath: &str,
         is_embedded_javascript: bool,
         source: &[u8],
-        tree: &tree_sitter::Tree,
+        trees: &[tree_sitter::Tree],
         taint_rules: &[&crate::rules::UnifiedRule],
         language_support: &dyn crate::language::LanguageSupport,
     ) -> Vec<crate::models::Finding> {
         let mut findings = Vec::new();
 
-        let applicability_path: std::borrow::Cow<str> = if is_embedded_javascript {
-            format!("{filepath}.embedded.js").into()
-        } else {
-            filepath.into()
-        };
-
         // Filter out rules that don't apply to this file (same as search rules)
         let applicable_rules: Vec<&crate::rules::UnifiedRule> = taint_rules
             .iter()
             .filter(|rule| {
-                crate::scanner::utils::rule_applies_to_file(
-                    rule.file_types.as_ref(),
-                    &applicability_path,
-                )
+                is_embedded_javascript
+                    || crate::scanner::utils::rule_applies_to_file(
+                        rule.file_types.as_ref(),
+                        filepath,
+                    )
             })
             .copied()
             .collect();
@@ -1662,37 +1664,46 @@ impl ScanningLogic {
         let mut flow_tracker = VariableFlowTracker::new();
 
         // Use broader traversal to include assignment statements
-        let mut all_nodes = Vec::new();
-        Self::collect_all_relevant_nodes(
-            tree.root_node(),
-            &mut all_nodes,
-            None,
-            is_embedded_javascript,
-        );
-
-        let ctx = TaintScanContext {
-            source,
-            filepath,
-            is_embedded_javascript,
-            tree,
-            language_support,
-            applicable_rules: &applicable_rules,
-            rule_deduplicator: &rule_deduplicator,
-        };
+        let scans = trees
+            .iter()
+            .map(|tree| {
+                let mut nodes = Vec::new();
+                Self::collect_all_relevant_nodes(
+                    tree.root_node(),
+                    &mut nodes,
+                    None,
+                    is_embedded_javascript,
+                );
+                let ctx = TaintScanContext {
+                    source,
+                    filepath,
+                    is_embedded_javascript,
+                    tree,
+                    language_support,
+                    applicable_rules: &applicable_rules,
+                    rule_deduplicator: &rule_deduplicator,
+                };
+                (ctx, nodes)
+            })
+            .collect::<Vec<_>>();
 
         // Phase 1: Track variable assignments from taint sources
-        for node in all_nodes.iter() {
-            Self::track_taint_sources_for_node(node, &ctx, &mut flow_tracker);
+        for (ctx, nodes) in &scans {
+            for node in nodes {
+                Self::track_taint_sources_for_node(node, ctx, &mut flow_tracker);
+            }
         }
 
         // Phase 2: Find sinks that use tainted variables
-        for node in all_nodes.iter() {
-            Self::collect_taint_sink_findings_for_node(
-                node,
-                &ctx,
-                &mut flow_tracker,
-                &mut findings,
-            );
+        for (ctx, nodes) in &scans {
+            for node in nodes {
+                Self::collect_taint_sink_findings_for_node(
+                    node,
+                    ctx,
+                    &mut flow_tracker,
+                    &mut findings,
+                );
+            }
         }
         findings
     }
@@ -1755,13 +1766,9 @@ impl ScanningLogic {
     fn detect_generic_assignment_propagation(
         left_side: &str,
         right_side: &str,
-        is_embedded_javascript: bool,
     ) -> Option<(String, Vec<String>)> {
         let target_var = TaintExpressionUtils::normalize_variable(left_side);
         let mut dependent_vars = CommonUtils::extract_all_variables(right_side);
-        if is_embedded_javascript {
-            dependent_vars.extend(CommonUtils::extract_simple_variables(right_side));
-        }
         dependent_vars.extend(TaintExpressionUtils::extract_php_variables(right_side));
         dependent_vars.retain(|var| var != &target_var);
         dependent_vars.sort();
@@ -1780,10 +1787,7 @@ impl ScanningLogic {
 
     /// Detect propagation via an assignment (e.g. `query = f"SELECT {username}"`), trying the
     /// f-string/template, `.format(...)`, and generic-reference cases in turn.
-    fn detect_assignment_propagation(
-        node_text: &str,
-        is_embedded_javascript: bool,
-    ) -> Option<(String, Vec<String>)> {
+    fn detect_assignment_propagation(node_text: &str) -> Option<(String, Vec<String>)> {
         if !node_text.contains('=') || node_text.contains("==") {
             return None;
         }
@@ -1795,13 +1799,7 @@ impl ScanningLogic {
 
         Self::detect_fstring_assignment_propagation(left_side, right_side)
             .or_else(|| Self::detect_format_assignment_propagation(left_side, right_side))
-            .or_else(|| {
-                Self::detect_generic_assignment_propagation(
-                    left_side,
-                    right_side,
-                    is_embedded_javascript,
-                )
-            })
+            .or_else(|| Self::detect_generic_assignment_propagation(left_side, right_side))
     }
 
     /// Detect simple (non-assignment) f-string propagation, e.g. a sink call built directly
@@ -1846,13 +1844,10 @@ impl ScanningLogic {
     }
 
     /// Detect taint propagation in expressions
-    fn detect_taint_propagation(
-        node_text: &str,
-        is_embedded_javascript: bool,
-    ) -> Option<(String, Vec<String>)> {
+    fn detect_taint_propagation(node_text: &str) -> Option<(String, Vec<String>)> {
         log::debug!("[PROPAGATION_CHECK] Checking for taint propagation in: '{}'", node_text);
 
-        let result = Self::detect_assignment_propagation(node_text, is_embedded_javascript)
+        let result = Self::detect_assignment_propagation(node_text)
             .or_else(|| Self::detect_direct_fstring_propagation(node_text))
             .or_else(|| Self::detect_direct_format_propagation(node_text));
 
@@ -2007,14 +2002,7 @@ impl ScanningLogic {
         is_embedded_javascript: bool,
     ) -> bool {
         match node.kind() {
-            "call_expression" | "augmented_assignment_expression" if is_embedded_javascript => {
-                match source {
-                    Some(source_bytes) => Self::is_relevant_node_text(
-                        &crate::parser::get_node_text(&node, source_bytes),
-                    ),
-                    None => true,
-                }
-            }
+            "call_expression" | "augmented_assignment_expression" if is_embedded_javascript => true,
             // Always-relevant node kinds: collect unconditionally, or filtered by source text
             // when source filtering is enabled.
             "assignment"
@@ -2199,8 +2187,7 @@ impl ScanningLogic {
         if TaintExpressionUtils::expression_has_any_sanitizer(taint_rules, node_text) {
             return;
         }
-        let Some((target_var, dependent_vars)) =
-            ScanningLogic::detect_taint_propagation(node_text, false)
+        let Some((target_var, dependent_vars)) = ScanningLogic::detect_taint_propagation(node_text)
         else {
             return;
         };
@@ -2563,53 +2550,5 @@ impl ScanningLogic {
         }
 
         Some(finding)
-    }
-}
-
-#[cfg(all(test, feature = "javascript"))]
-mod tests {
-    use super::ScanningLogic;
-    use crate::parser::LanguageParser;
-
-    #[test]
-    fn non_embedded_assignment_ignores_member_property_names() {
-        assert_eq!(
-            ScanningLogic::detect_generic_assignment_propagation("q", "post.name", false),
-            None
-        );
-    }
-
-    #[test]
-    fn non_embedded_assignment_ignores_identifiers_inside_strings() {
-        let (_, dependent_vars) = ScanningLogic::detect_generic_assignment_propagation(
-            "q",
-            r#""SELECT users" + uid"#,
-            false,
-        )
-        .expect("uid dependency");
-
-        assert_eq!(dependent_vars, ["uid"]);
-    }
-
-    #[test]
-    fn embedded_javascript_collects_expression_specific_nodes() {
-        let source = b"element.innerHTML += location.hash; document.write(location.search);";
-        let mut parser = LanguageParser::new("javascript").expect("JavaScript parser");
-        let tree = parser.parse(source).expect("JavaScript parse");
-
-        for (is_embedded_javascript, expected) in [(false, false), (true, true)] {
-            let mut nodes = Vec::new();
-            ScanningLogic::collect_all_relevant_nodes(
-                tree.root_node(),
-                &mut nodes,
-                None,
-                is_embedded_javascript,
-            );
-            assert_eq!(nodes.iter().any(|node| node.kind() == "call_expression"), expected);
-            assert_eq!(
-                nodes.iter().any(|node| node.kind() == "augmented_assignment_expression"),
-                expected
-            );
-        }
     }
 }

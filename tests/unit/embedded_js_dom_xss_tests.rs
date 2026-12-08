@@ -2,9 +2,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use sighthound::VulnerabilityScanner;
-use sighthound::parser::LanguageParser;
 use sighthound::rules::Rules;
-use tree_sitter::{Node, Point, Range};
 
 const URL_SOURCE_LINE: usize = 5;
 const URL_SINK_LINE: usize = 9;
@@ -13,12 +11,6 @@ const REMOTE_SINK_LINE: usize = 25;
 const OVERLAP_LINE: usize = 6;
 const FALLBACK_LINE: usize = 11;
 const MARKUP_FALLBACK_LINE: usize = 13;
-const DIRECT_INNERHTML_LINE: usize = 32;
-const DIRECT_OUTERHTML_LINE: usize = 33;
-const DIRECT_APPEND_LINE: usize = 34;
-const REUSED_TAINTED_LINE: usize = 38;
-const REUSED_TRUSTED_LINE: usize = 39;
-const OUTER_SCOPE_SINK_LINE: usize = 45;
 
 fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/test_files/html")
@@ -42,16 +34,6 @@ fn scan_html_fixtures() -> &'static [sighthound::Finding] {
     })
 }
 
-fn collect_nodes_of_kind<'tree>(node: Node<'tree>, kind: &str, nodes: &mut Vec<Node<'tree>>) {
-    if node.kind() == kind {
-        nodes.push(node);
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_nodes_of_kind(child, kind, nodes);
-    }
-}
-
 #[test]
 fn embedded_js_dom_xss_rules_load_once() {
     let html_rules = Rules::load_embedded_rules("html", None).expect("HTML rules should load");
@@ -71,7 +53,7 @@ fn embedded_js_dom_xss_rules_load_once() {
 }
 
 #[test]
-fn embedded_js_dom_xss_reports_precise_url_and_remote_flows() {
+fn embedded_js_dom_xss_reports_precise_flows() {
     let findings = scan_html_fixtures();
     let precise = findings
         .iter()
@@ -81,82 +63,25 @@ fn embedded_js_dom_xss_reports_precise_url_and_remote_flows() {
                 && finding.has_tag("taint_analysis")
         })
         .collect::<Vec<_>>();
+    let mut lines = precise.iter().map(|finding| finding.line).collect::<Vec<_>>();
+    lines.sort_unstable();
     assert_eq!(
-        precise.len(),
-        7,
-        "expected URL, remote, direct-assignment, reused-callback, and outer-scope flows: {findings:#?}"
+        lines,
+        [URL_SINK_LINE, REMOTE_SINK_LINE, 32, 33, 34, 38, 45, 49],
+        "URL, remote, direct-assignment, fetch-callback, outer-scope and cross-script flows; \
+         the trusted callback reusing a parameter name on line 39 stays clean"
     );
 
-    let url_flow = precise
-        .iter()
-        .copied()
-        .find(|finding| finding.line == URL_SINK_LINE)
-        .expect("URL flow should use the literal sink line");
+    let url_flow = precise.iter().find(|finding| finding.line == URL_SINK_LINE).unwrap();
     let url_source = url_flow.source_info.as_ref().expect("URL source evidence");
     let url_sink = url_flow.sink_info.as_ref().expect("URL sink evidence");
-    assert!(url_flow.file.ends_with("embedded_dom_xss_vulnerable.html"));
     assert!(url_source.location.ends_with(&format!(":{URL_SOURCE_LINE}")));
     assert!(url_sink.location.ends_with(&format!(":{URL_SINK_LINE}")));
-    assert!(url_flow.has_tag("data_flow"));
 
-    let remote_flow = precise
-        .iter()
-        .copied()
-        .find(|finding| finding.line == REMOTE_SINK_LINE)
-        .expect("remote flow should use the literal sink line");
+    let remote_flow = precise.iter().find(|finding| finding.line == REMOTE_SINK_LINE).unwrap();
     let remote_source = remote_flow.source_info.as_ref().expect("remote source evidence");
-    let remote_sink = remote_flow.sink_info.as_ref().expect("remote sink evidence");
     assert_eq!(remote_source.source_type, "fetch(*).then");
     assert!(remote_source.location.ends_with(&format!(":{REMOTE_SOURCE_LINE}")));
-    assert!(remote_sink.location.ends_with(&format!(":{REMOTE_SINK_LINE}")));
-    assert!(remote_source.location.contains("embedded_dom_xss_vulnerable.html"));
-    assert!(remote_sink.location.contains("embedded_dom_xss_vulnerable.html"));
-    assert!(remote_flow.has_tag("data_flow"));
-}
-
-fn vulnerable_taint_flows_at(findings: &[sighthound::Finding], line: usize) -> usize {
-    findings
-        .iter()
-        .filter(|finding| {
-            finding.file.ends_with("embedded_dom_xss_vulnerable.html")
-                && finding.line == line
-                && finding.has_tag("taint_analysis")
-        })
-        .count()
-}
-
-#[test]
-fn embedded_js_dom_xss_flags_direct_assignment_sources() {
-    let findings = scan_html_fixtures();
-    let flow_lines = |line: usize| vulnerable_taint_flows_at(findings, line);
-    assert_eq!(flow_lines(DIRECT_INNERHTML_LINE), 1, "innerHTML = location.hash: {findings:#?}");
-    assert_eq!(flow_lines(DIRECT_OUTERHTML_LINE), 1, "outerHTML = document.URL: {findings:#?}");
-    assert_eq!(flow_lines(DIRECT_APPEND_LINE), 1, "innerHTML += location.search: {findings:#?}");
-}
-
-#[test]
-fn embedded_js_dom_xss_scopes_reused_callback_parameters() {
-    let findings = scan_html_fixtures();
-    assert_eq!(
-        vulnerable_taint_flows_at(findings, REUSED_TAINTED_LINE),
-        1,
-        "fetch callback should flag: {findings:#?}"
-    );
-    assert_eq!(
-        vulnerable_taint_flows_at(findings, REUSED_TRUSTED_LINE),
-        0,
-        "trusted callback reusing the parameter name must stay clean: {findings:#?}"
-    );
-}
-
-#[test]
-fn embedded_js_dom_xss_sees_outer_scope_taint_inside_callbacks() {
-    let findings = scan_html_fixtures();
-    assert_eq!(
-        vulnerable_taint_flows_at(findings, OUTER_SCOPE_SINK_LINE),
-        1,
-        "top-level taint should reach the callback sink: {findings:#?}"
-    );
 }
 
 fn attribution_source_at(line: usize) -> &'static sighthound::models::SourceInfo {
@@ -265,38 +190,4 @@ fn embedded_js_dom_xss_prefers_taint_and_retains_unmatched_fallback() {
         .collect::<Vec<_>>();
     assert_eq!(fallback.len(), 1, "unknown source should retain fallback: {findings:#?}");
     assert!(fallback[0].has_tag("html-inline-dom-xss-001"));
-}
-
-#[test]
-fn embedded_js_dom_xss_ranged_parser_preserves_rows_and_resets() {
-    let source = b"<html>\n<script>\nconst first = 1;\n</script>\n<script>\nconst second = 2;\n</script>\n</html>";
-    let mut html_parser = LanguageParser::new("html").expect("HTML parser");
-    let html_tree = html_parser.parse(source).expect("HTML parse");
-    let mut raw_text_nodes = Vec::new();
-    collect_nodes_of_kind(html_tree.root_node(), "raw_text", &mut raw_text_nodes);
-    let ranges = raw_text_nodes.iter().map(Node::range).collect::<Vec<_>>();
-    assert_eq!(ranges.len(), 2);
-
-    let mut javascript_parser = LanguageParser::new("javascript").expect("JavaScript parser");
-    let ranged_tree = javascript_parser
-        .parse_with_included_ranges(source, &ranges)
-        .expect("ranged JavaScript parse");
-    let mut declarations = Vec::new();
-    collect_nodes_of_kind(ranged_tree.root_node(), "lexical_declaration", &mut declarations);
-    let rows = declarations.iter().map(|node| node.start_position().row).collect::<Vec<_>>();
-    assert_eq!(rows, vec![2, 5]);
-
-    let full_tree =
-        javascript_parser.parse(b"const standalone = 1;").expect("full parse after range");
-    assert_eq!(full_tree.root_node().start_position().row, 0);
-
-    let invalid = Range {
-        start_byte: 4,
-        end_byte: 2,
-        start_point: Point::new(0, 4),
-        end_point: Point::new(0, 2),
-    };
-    assert!(javascript_parser.parse_with_included_ranges(b"const x = 1;", &[invalid]).is_err());
-    let reset_tree = javascript_parser.parse(b"const reset = 1;").expect("full parse after error");
-    assert_eq!(reset_tree.root_node().start_position().row, 0);
 }

@@ -122,7 +122,8 @@ fn load_rules(cli: &Cli, context: &ScanContext) -> Result<Rules> {
                     all_rules.push(rules);
                 }
 
-                if let Some(dom_xss_rules) = load_file_dom_xss_taint_rule(language, base_rules_dir)
+                if let Some(dom_xss_rules) =
+                    load_file_dom_xss_taint_rule(language, base_rules_dir, pattern_type)
                 {
                     all_rules.push(dom_xss_rules);
                 }
@@ -153,12 +154,16 @@ fn load_rules(cli: &Cli, context: &ScanContext) -> Result<Rules> {
     }
 }
 
-fn load_file_dom_xss_taint_rule(language: &str, base_rules_dir: &str) -> Option<Rules> {
+fn load_file_dom_xss_taint_rule(
+    language: &str,
+    base_rules_dir: &str,
+    pattern_type: &str,
+) -> Option<Rules> {
     if language != "html" {
         return None;
     }
     let javascript_rules_dir = format!("{}/javascript", base_rules_dir);
-    let rule = Rules::load_from_directory(&javascript_rules_dir)
+    let rule = Rules::load_from_directory_with_exclusions(&javascript_rules_dir, pattern_type)
         .ok()
         .and_then(|rules| rules.frontend_dom_xss_rule_only());
     if rule.is_none() {
@@ -327,7 +332,9 @@ fn load_rules_for_detected_language(cli: &Cli, language: &str) -> Result<Option<
             all_rules.push(base_rules);
         }
 
-        if let Some(dom_xss_rules) = load_file_dom_xss_taint_rule(language, base_rules_dir) {
+        if let Some(dom_xss_rules) =
+            load_file_dom_xss_taint_rule(language, base_rules_dir, pattern_type)
+        {
             all_rules.push(dom_xss_rules);
         }
 
@@ -736,33 +743,26 @@ mod tests {
         assert!(!rules.rules.is_empty());
     }
 
-    fn file_mode_dom_xss_taint_rule_count(languages: &[&str]) -> usize {
-        let mut cli = base_cli();
-        cli.use_file_rules = true;
-        cli.language = None;
-        cli.rules_path = None;
-        let context = base_context(languages);
-
-        let rules = load_rules(&cli, &context).expect("file rules should load");
-        rules.rules.iter().filter(|rule| crate::rules::is_frontend_dom_xss_taint_rule(rule)).count()
-    }
-
     #[test]
-    fn load_rules_file_mode_includes_dom_xss_taint_rule_for_html() {
-        assert_eq!(
-            file_mode_dom_xss_taint_rule_count(&["html"]),
-            1,
-            "html file rules must carry the DOM-XSS taint rule"
-        );
-    }
-
-    #[test]
-    fn load_rules_file_mode_keeps_one_dom_xss_taint_rule_for_html_plus_javascript() {
-        assert_eq!(
-            file_mode_dom_xss_taint_rule_count(&["html", "javascript"]),
-            1,
-            "canonical DOM-XSS taint rule must not duplicate"
-        );
+    fn load_rules_file_mode_carries_one_excluding_dom_xss_taint_rule() {
+        let expected = Rules::load_from_directory_with_exclusions("rules/javascript", "frontend")
+            .ok()
+            .and_then(|rules| rules.frontend_dom_xss_rule_only())
+            .expect("canonical DOM-XSS taint rule");
+        for languages in [&["html"][..], &["html", "javascript"]] {
+            let mut cli = base_cli();
+            cli.use_file_rules = true;
+            cli.language = None;
+            cli.rules_path = None;
+            let rules = load_rules(&cli, &base_context(languages)).expect("file rules should load");
+            let dom_xss_rules = rules
+                .rules
+                .iter()
+                .filter(|rule| crate::rules::is_frontend_dom_xss_taint_rule(rule))
+                .map(|rule| format!("{rule:?}"))
+                .collect::<Vec<_>>();
+            assert_eq!(dom_xss_rules, [format!("{:?}", expected.rules[0])], "{languages:?}");
+        }
     }
 
     #[test]
