@@ -84,7 +84,9 @@ fn embedded_js_dom_xss_reports_precise_flows() {
             56,
             57,
             58,
-            59
+            59,
+            61,
+            63
         ],
         "URL, remote, direct-assignment, fetch-callback, outer-scope, cross-script, direct-argument, sink-named-string, `this.value`, indexed and nested-property, selector and default-parameter flows; \
          the trusted callback reusing a parameter name on line 39 stays clean"

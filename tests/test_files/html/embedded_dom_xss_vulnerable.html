@@ -56,7 +56,10 @@
 <script>document.write(document.querySelector('input').value);</script>
 <script>var defaulted = location.hash; document.write(((value = defaulted) => value)());</script>
 <script>var outerLabel = location.hash; document.write((({ handler = outerLabel => outerLabel }) => outerLabel)({}));</script>
-<script>var titled = location.hash; document.writeln = () => titled;</script>
+<script>var titled = location.hash; document.body.innerHTML = titled;</script>
 <script>document.write(document.title);</script>
+<script>var srcValue = location.hash; var assets = { script: {} }; assets.script.src = srcValue;</script>
+<script>document.write(assets.title);</script>
+<script>var nestedDefault = location.hash; document.write((([value = nestedDefault] = []) => value)());</script>
 </body>
 </html>

@@ -1248,6 +1248,9 @@ impl ScanningLogic {
     ) {
         match node.kind() {
             "assignment_pattern" | "object_assignment_pattern" => {
+                if let Some(pattern) = node.child_by_field_name("left") {
+                    Self::collect_javascript_parameter_reads(pattern, source, bound, reads);
+                }
                 if let Some(value) = node.child_by_field_name("right") {
                     Self::collect_javascript_reads(value, source, bound, reads);
                 }
@@ -1371,12 +1374,13 @@ impl ScanningLogic {
         if ctx.is_embedded_javascript
             && node
                 .child_by_field_name("left")
+                .filter(|target| target.kind() == "member_expression")
                 .map(|target| crate::parser::get_node_text(&target, ctx.source))
                 .is_some_and(|target| {
                     ctx.rule_deduplicator.sink_patterns.iter().any(|sink| {
                         match sink.strip_prefix('*') {
                             Some(suffix) => target.ends_with(suffix),
-                            None => target == *sink,
+                            None => target == *sink || target.ends_with(&format!(".{sink}")),
                         }
                     })
                 })
