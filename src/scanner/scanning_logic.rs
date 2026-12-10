@@ -21,12 +21,8 @@ impl ScanningLogic {
         let markup = language_support.search_semantics() == SearchSemantics::Markup;
         let mut node_text = (markup || Self::rule_needs_full_context(rule))
             .then(|| crate::parser::get_node_text(node, source));
-        let pattern_matches = crate::rules::rule_matches_pattern_unified(
-            rule,
-            node_text.as_deref().unwrap_or(func_name),
-        );
-
-        if !pattern_matches {
+        let text = node_text.as_deref().unwrap_or(func_name);
+        if !Self::rule_matches_node(rule, text, language_support) {
             return None;
         }
 
@@ -103,12 +99,42 @@ impl ScanningLogic {
             finding.sink_info = Some(sink_info);
         }
 
-        if language_support.name() == "sql" {
-            finding.end_line = finding.line;
-            Self::clamp_finding_to_matched_lines(&mut finding, source);
+        if language_support.matches_whole_file() {
+            let text = node_text.as_deref().unwrap_or(func_name);
+            Self::place_whole_file_finding(&mut finding, rule, node, text, source);
         }
 
         Some(finding)
+    }
+
+    fn rule_matches_node(
+        rule: &crate::rules::UnifiedRule,
+        text: &str,
+        language_support: &dyn crate::language::LanguageSupport,
+    ) -> bool {
+        if language_support.matches_whole_file() {
+            crate::rules::whole_file_rule_matches(rule, text)
+        } else {
+            crate::rules::rule_matches_pattern_unified(rule, text)
+        }
+    }
+
+    /// A whole-file language's finding goes on the line its match sits on, clamped to it.
+    /// The heuristic line search cannot resolve regex or glob patterns; the match can.
+    fn place_whole_file_finding(
+        finding: &mut crate::models::Finding,
+        rule: &crate::rules::UnifiedRule,
+        node: &tree_sitter::Node,
+        text: &str,
+        source: &[u8],
+    ) {
+        if let Some(start) = crate::rules::first_reported_match_start(rule, text) {
+            finding.line = node.start_position().row
+                + 1
+                + text[..start].bytes().filter(|b| *b == b'\n').count();
+        }
+        finding.end_line = finding.line;
+        Self::clamp_finding_to_matched_lines(finding, source);
     }
 
     fn rule_needs_full_context(rule: &crate::rules::UnifiedRule) -> bool {
@@ -168,11 +194,12 @@ impl ScanningLogic {
         let mut findings: Vec<crate::models::Finding> = Vec::new();
         let mut processed_lines = std::collections::HashSet::new();
         let markup = language_support.search_semantics() == SearchSemantics::Markup;
-        // Markup only: key -> index into `findings`, so a collision replaces the right
-        // finding. A `findings.iter_mut().find(..)` over the key would match the first
+        let keyed_by_rule = Self::dedups_by_rule(language_support);
+        // Markup and whole-file: key -> index into `findings`, so a collision replaces the
+        // right finding. A `findings.iter_mut().find(..)` over the key would match the first
         // finding on that line regardless of which rule produced it, and clobber an
         // unrelated finding when two rules hit one line.
-        let mut markup_index: std::collections::HashMap<(usize, &str), usize> =
+        let mut rule_index: std::collections::HashMap<(usize, &str, &str), usize> =
             std::collections::HashMap::new();
 
         let call_nodes: Vec<tree_sitter::Node> =
@@ -187,7 +214,7 @@ impl ScanningLogic {
                     .enumerate()
                     .filter(|(_, rule)| match &markup_text {
                         Some(text) => crate::rules::rule_matches_pattern_unified(rule, text),
-                        None => Self::rule_might_match_function(rule, func_name),
+                        None => Self::rule_might_match_node(rule, func_name, language_support),
                     })
                     .map(|(idx, rule)| (idx, *rule))
                     .collect();
@@ -201,18 +228,16 @@ impl ScanningLogic {
                         func_name,
                         language_support,
                     ) {
-                        if markup {
-                            // Markup needs rule identity: ancestor and descendant findings carry
-                            // different `function` values ("a" for the start tag, "href" for the
-                            // attribute) and would not collapse under the AST key. `id` is Option
-                            // on UnifiedRule, so fall back name -> finding_type.
+                        if keyed_by_rule {
+                            // `id` is Option on UnifiedRule, so fall back name -> finding_type,
+                            // with severity so a Critical never collapses into less.
                             let rule_key = rule
                                 .id
                                 .as_deref()
                                 .or(rule.name.as_deref())
                                 .unwrap_or_else(|| rule.get_finding_type());
-                            let line_key = (finding.line, rule_key);
-                            match markup_index.get(&line_key) {
+                            let line_key = (finding.line, rule_key, rule.get_severity());
+                            match rule_index.get(&line_key) {
                                 Some(&idx) => {
                                     // Tightest node span wins: the snippet is
                                     // get_node_text of the matching node, so a shorter
@@ -223,7 +248,7 @@ impl ScanningLogic {
                                     }
                                 }
                                 None => {
-                                    markup_index.insert(line_key, findings.len());
+                                    rule_index.insert(line_key, findings.len());
                                     findings.push(finding);
                                 }
                             }
@@ -269,6 +294,15 @@ impl ScanningLogic {
         }
 
         findings
+    }
+
+    /// Markup needs rule identity to dedup: ancestor and descendant findings carry different
+    /// `function` values ("a" for the start tag, "href" for the attribute) and would not
+    /// collapse under the AST key. Whole-file needs it for the opposite reason: `function` is
+    /// the matched line, which every rule on that line shares.
+    fn dedups_by_rule(language_support: &dyn crate::language::LanguageSupport) -> bool {
+        language_support.search_semantics() == SearchSemantics::Markup
+            || language_support.matches_whole_file()
     }
 
     fn scan_assignments(
@@ -560,6 +594,16 @@ impl ScanningLogic {
     }
 
     /// Check if a rule might match the function name (optimized pattern-based pre-filter)
+    /// Cheap prefilter before `check_rule_against_node`. A whole-file language's node is the
+    /// file, matched in full there; the call-name prefilter would drop `regex:` patterns.
+    fn rule_might_match_node(
+        rule: &crate::rules::UnifiedRule,
+        func_name: &str,
+        language_support: &dyn crate::language::LanguageSupport,
+    ) -> bool {
+        language_support.matches_whole_file() || Self::rule_might_match_function(rule, func_name)
+    }
+
     fn rule_might_match_function(rule: &crate::rules::UnifiedRule, func_name: &str) -> bool {
         let patterns_to_check = if let Some(patterns) = &rule.patterns {
             patterns.as_slice()
@@ -2058,9 +2102,9 @@ impl ScanningLogic {
         taint_rules: &[&crate::rules::UnifiedRule],
         language_support: &dyn crate::language::LanguageSupport,
     ) -> Vec<crate::models::Finding> {
-        // Markup has no taint rules, and its findings need the whole-element matching, line
-        // attribution, dedup and clamp that only `scan_file_with_rules` does.
-        if language_support.search_semantics() == SearchSemantics::Markup {
+        // Markup and whole-file languages have no taint rules, and their findings need the
+        // matching, line attribution, dedup and clamp that only `scan_file_with_rules` does.
+        if Self::dedups_by_rule(language_support) {
             return Self::scan_file_with_rules(
                 filepath,
                 source,
@@ -2307,11 +2351,6 @@ impl ScanningLogic {
             line,
             taint_context_info,
         );
-
-        if language_support.name() == "sql" {
-            finding.end_line = finding.line;
-            Self::clamp_finding_to_matched_lines(&mut finding, source);
-        }
 
         Some(finding)
     }

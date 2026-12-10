@@ -375,6 +375,224 @@ fn sql_explicit_taint_analysis_returns_empty_findings_without_taint_rules() {
     );
 }
 
+// XML, properties and config are ported from the 0.1.2 fork that fusion vendors, and are
+// matched textually like SQL. Each unsafe fixture reports its findings, clamped to the
+// matched line; each safe fixture stays clean. Lines were measured, not guessed. Rules come
+// from the embedded packs, so `config` files also get the properties and XML rules that
+// list their extensions.
+#[cfg(all(feature = "xml", feature = "properties", feature = "config"))]
+#[test]
+fn text_matched_ports_detect_unsafe_lines_and_leave_safe_clean() {
+    const XXE: &str = "XML External Entity (XXE)";
+    const HTTP: &str = "Insecure Communication";
+    const CONFIG: &str = "Insecure Configuration";
+    // (language, fixture, expected (line, finding type) pairs)
+    type Case = (&'static str, &'static str, &'static [(usize, &'static str)]);
+    // A line two rules match has a finding from each: the entity declaration and its `file://`
+    // URL, or the XML and config packs' HTTP rules on a `.config`.
+    let cases: &[Case] = &[
+        ("xml", "xml/unsafe.xml", &[(2, XXE), (2, XXE), (5, HTTP), (6, "LDAP Injection Risk")]),
+        ("xml", "xml/unsafe_remote_dtd.xml", &[(2, XXE)]),
+        ("xml", "xml/unsafe.svg", &[(2, XXE), (2, XXE)]),
+        ("xml", "xml/safe.xml", &[]),
+        ("properties", "properties/unsafe.properties", &[(2, CONFIG), (3, CONFIG)]),
+        ("properties", "properties/safe.properties", &[]),
+        ("config", "config/unsafe.config", &[(4, CONFIG), (7, HTTP), (7, HTTP)]),
+        ("config", "config/unsafe.ini", &[(2, CONFIG)]),
+        ("config", "config/unsafe.yml", &[(2, "Security Misconfiguration"), (5, HTTP)]),
+        ("config", "config/safe.config", &[]),
+        // One line with no trailing newline: a glob `*` would match any origin here.
+        ("config", "config/safe.yml", &[]),
+    ];
+    for (language, fixture, expected) in cases {
+        let name = format!("case_{}", fixture.rsplit('/').next().unwrap());
+        let staging = stage_dir();
+        stage_file(
+            staging.path(),
+            &format!("tests/test_files/strictness_languages/{fixture}"),
+            &name,
+            &[],
+        );
+
+        let rules = Rules::load_embedded_rules(language, None)
+            .unwrap_or_else(|e| panic!("failed to load {language} rules: {e}"));
+        let findings = scan_language_simple_with_rules(staging.path(), language, rules);
+
+        let mut found: Vec<(usize, &str)> = findings_in_file(&findings, &name)
+            .iter()
+            .map(|f| {
+                assert_eq!(f.end_line, f.line, "{fixture}: finding not clamped: {f:?}");
+                assert!(!f.snippet.contains('\n'), "{fixture}: finding not clamped: {f:?}");
+                (f.line, f.finding_type.as_str())
+            })
+            .collect();
+        found.sort();
+        assert_eq!(found, *expected, "{fixture}: findings");
+    }
+}
+
+// Fusion runs auto-detect mode over a directory, so each extension must reach the packs
+// whose rules list it, with embedded rules (the default) and with `--use-file-rules`.
+#[cfg(all(feature = "xml", feature = "properties", feature = "config"))]
+#[test]
+fn text_matched_ports_are_auto_detected() {
+    let staging = stage_dir();
+    let fixtures = [
+        ("xml/unsafe.xml", "case.xml", "XML External Entity (XXE)"),
+        ("xml/unsafe.svg", "case.svg", "XML External Entity (XXE)"),
+        ("properties/unsafe.properties", "case.properties", "Insecure Configuration"),
+        ("config/unsafe.config", "case.config", "Insecure Configuration"),
+        ("config/unsafe.ini", "case.ini", "Insecure Configuration"),
+    ];
+    for (fixture, name, _) in fixtures {
+        let fixture = format!("tests/test_files/strictness_languages/{fixture}");
+        stage_file(staging.path(), &fixture, name, &[]);
+    }
+    let root = staging.path().to_str().unwrap();
+
+    for extra in [None, Some("--use-file-rules")] {
+        let mut args = vec!["--output-format", "json", root];
+        args.extend(extra);
+        let findings = run_cli_json(&args);
+        for (_, name, finding_type) in fixtures {
+            assert!(
+                findings.iter().any(|f| {
+                    f["file"].as_str().is_some_and(|p| p.ends_with(name))
+                        && f["finding_type"] == finding_type
+                }),
+                "auto-detect {extra:?} should report {finding_type} in {name}, got {findings:?}"
+            );
+        }
+    }
+}
+
+// Two rules can report the same finding type on one line. Keeping only the first let a
+// Medium hide a Critical, so `--fail-on-severity critical` exited 0.
+#[cfg(feature = "config")]
+#[test]
+fn whole_file_dedup_keeps_each_rule_on_a_shared_line() {
+    let staging = stage_dir();
+    let content = r#"{"allow_origin": "*", "authentication": false}"#;
+    write_staged_file(staging.path(), "case.json", content);
+    let root = staging.path().to_str().unwrap();
+
+    let findings = run_cli_json(&["--output-format", "json", root]);
+    let mut severities: Vec<&str> =
+        findings.iter().filter_map(|f| f["severity"].as_str()).collect();
+    severities.sort();
+    assert_eq!(severities, ["Critical", "Medium"], "{findings:?}");
+
+    let gated = run_cli_raw(&["--output-format", "json", "--fail-on-severity", "critical", root]);
+    assert_eq!(gated.status.code(), Some(1), "the Critical finding should fail the gate");
+}
+
+// `--language-filter` takes the unified scan path, which must report what the plain one does.
+#[cfg(all(feature = "xml", feature = "properties", feature = "config", feature = "sql"))]
+#[test]
+fn language_filter_reports_the_same_whole_file_findings() {
+    for (language, fixture) in [
+        ("xml", "xml/unsafe.xml"),
+        ("xml", "xml/unsafe.svg"),
+        ("properties", "properties/unsafe.properties"),
+        ("config", "config/unsafe.config"),
+        ("config", "config/unsafe.ini"),
+        ("config", "config/unsafe.yml"),
+        ("sql", "sql/unsafe.sql"),
+    ] {
+        let staging = stage_dir();
+        let name = format!("case.{}", fixture.rsplit('.').next().unwrap());
+        let fixture = format!("tests/test_files/strictness_languages/{fixture}");
+        stage_file(staging.path(), &fixture, &name, &[]);
+        let root = staging.path().to_str().unwrap();
+
+        for mode in [None, Some(language)] {
+            let scan = |filter: &[&str]| {
+                let mut args = vec!["--output-format", "json"];
+                args.extend(filter);
+                args.push(root);
+                args.extend(mode);
+                let mut found: Vec<String> =
+                    run_cli_json(&args).iter().map(Value::to_string).collect();
+                found.sort();
+                found
+            };
+            let plain = scan(&[]);
+            assert!(!plain.is_empty(), "{fixture} ({mode:?}) should report findings");
+            assert_eq!(scan(&["--language-filter", language]), plain, "{fixture} ({mode:?})");
+        }
+    }
+}
+
+#[cfg(feature = "xml")]
+#[test]
+fn excluded_attribute_does_not_hide_another_match_of_its_rule() {
+    let staging = stage_dir();
+    let unsafe_xml = "<r>\n<site path=\"/\"/>\n<path>/etc/passwd</path>\n</r>\n";
+    write_staged_file(staging.path(), "unsafe.xml", unsafe_xml);
+    write_staged_file(staging.path(), "safe.xml", "<r>\n<site path=\"/\"/>\n</r>\n");
+
+    let findings = run_cli_json(&["--output-format", "json", staging.path().to_str().unwrap()]);
+    let found: Vec<(u64, &str)> = findings
+        .iter()
+        .map(|f| (f["line"].as_u64().unwrap(), f["snippet"].as_str().unwrap()))
+        .collect();
+    assert_eq!(found, [(3, "<path>/etc/passwd</path>")]);
+}
+
+// An all-language unified scan has no language of its own (`""`), so the prefilter must
+// still let an SVG through to the XML rules.
+#[cfg(feature = "xml")]
+#[test]
+fn all_language_unified_scan_reaches_svg() {
+    let staging = stage_dir();
+    let fixture = "tests/test_files/strictness_languages/xml/unsafe.svg";
+    stage_file(staging.path(), fixture, "case.svg", &[]);
+    let rules = Rules::load_embedded_rules("xml", None).expect("failed to load xml rules");
+
+    let findings = scan_language_unified_with_rules(staging.path(), "", rules);
+    assert!(findings.iter().any(|f| f.finding_type.contains("XXE")), "{findings:?}");
+}
+
+// `Path::extension()` is None for `.env`: the whole basename is the stem.
+#[cfg(all(feature = "properties", feature = "config"))]
+#[test]
+fn dotenv_basename_is_scanned_as_config() {
+    let staging = stage_dir();
+    write_staged_file(staging.path(), ".env", "PORT=8080\nDEBUG=true\n");
+    let root = staging.path().to_str().unwrap();
+
+    let modes: [&[&str]; 4] = [
+        &[root],
+        &[root, "config"],
+        &[root, "--use-file-rules"],
+        &[root, "--language-filter", "config"],
+    ];
+    for mode in modes {
+        let args = [&["--output-format", "json"][..], mode].concat();
+        let findings = run_cli_json(&args);
+        assert_eq!(findings.len(), 1, "{mode:?}: {findings:?}");
+        assert_eq!(findings[0]["line"], 2, "{mode:?}");
+        assert_eq!(findings[0]["finding_type"], "Insecure Configuration", "{mode:?}");
+    }
+}
+
+#[cfg(feature = "sql")]
+#[test]
+fn trailing_star_glob_reports_the_line_it_is_anchored_on() {
+    let body = "EXEC(@first);\nSELECT 1;\nEXEC(@second);\n";
+    for (padding, line) in [("", 1), ("\n\n", 3)] {
+        let staging = stage_dir();
+        write_staged_file(staging.path(), "case.sql", &format!("{padding}{body}"));
+        let findings = run_cli_json(&["--output-format", "json", staging.path().to_str().unwrap()]);
+        let exec = findings
+            .iter()
+            .find(|f| f["severity"] == "High")
+            .unwrap_or_else(|| panic!("EXEC( should be reported, got {findings:?}"));
+        assert_eq!(exec["line"], line);
+        assert_eq!(exec["snippet"], "EXEC(@first);");
+    }
+}
+
 /// A language whose rule pack ships search rules but no `mode = "taint"` rules must not
 /// abort the scan. Scanning a SINGLE FILE is load-bearing: a directory scan merges in
 /// python/javascript taint rules, the zero-taint-rule guard never fires, and the test
