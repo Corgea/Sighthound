@@ -486,10 +486,11 @@ fn whole_file_dedup_keeps_each_rule_on_a_shared_line() {
     assert_eq!(gated.status.code(), Some(1), "the Critical finding should fail the gate");
 }
 
-// `--language-filter` takes the unified scan path, which must report what the plain one does.
+// `--language-filter` and `--code-type` take the unified scan path, which must report what the
+// plain one does.
 #[cfg(all(feature = "xml", feature = "properties", feature = "config", feature = "sql"))]
 #[test]
-fn language_filter_reports_the_same_whole_file_findings() {
+fn filtered_scans_report_the_same_whole_file_findings() {
     for (language, fixture) in [
         ("xml", "xml/unsafe.xml"),
         ("xml", "xml/unsafe.svg"),
@@ -519,6 +520,17 @@ fn language_filter_reports_the_same_whole_file_findings() {
             let plain = scan(&[]);
             assert!(!plain.is_empty(), "{fixture} ({mode:?}) should report findings");
             assert_eq!(scan(&["--language-filter", language]), plain, "{fixture} ({mode:?})");
+            // SQL is backend code, so only the frontend filter may drop it.
+            for code_type in ["backend", "frontend"]
+                .into_iter()
+                .filter(|ct| language != "sql" || *ct == "backend")
+            {
+                assert_eq!(
+                    scan(&["--code-type", code_type]),
+                    plain,
+                    "{fixture} ({mode:?}, --code-type {code_type})"
+                );
+            }
         }
     }
 }

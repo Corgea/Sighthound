@@ -249,6 +249,8 @@ impl CodeTypeDetector {
             "javascript" | "typescript" | "tsx" | "jsx" => CodeType::Frontend,
             "python" | "java" | "rust" | "go" | "php" | "ruby" | "objectscript" | "c" | "cpp"
             | "c#" | "csharp" | "sql" => CodeType::Backend,
+            // Configuration serves either side, so neither code-type filter drops it.
+            "xml" | "properties" | "config" => CodeType::Both,
             _ => CodeType::Unknown,
         }
     }
