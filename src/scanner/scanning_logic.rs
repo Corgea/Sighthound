@@ -3,7 +3,9 @@
 use crate::common::CommonUtils;
 use crate::language::SearchSemantics;
 use crate::scanner::ast_provenance;
-use crate::scanner::flow_tracker::{TaintVariableInfo, VariableFlowTracker};
+use crate::scanner::flow_tracker::{
+    EMBEDDED_JS_SCOPE_SEPARATOR, TaintVariableInfo, VariableFlowTracker,
+};
 use crate::scanner::scan_context::{EnhancedSearchContext, SinkSite, TaintScanContext};
 use crate::scanner::taint_utils::{TaintExpressionUtils, TaintRuleDeduplicator};
 
@@ -952,6 +954,87 @@ impl ScanningLogic {
         }
     }
 
+    fn member_property_is_then(node: tree_sitter::Node, source: &[u8]) -> bool {
+        node.kind() == "member_expression"
+            && node.child_by_field_name("property").is_some_and(|property| {
+                crate::parser::get_node_text_slice(&property, source) == "then"
+            })
+    }
+
+    fn promise_source_root<'tree>(
+        callee: tree_sitter::Node<'tree>,
+        source: &[u8],
+    ) -> Option<tree_sitter::Node<'tree>> {
+        let mut receiver = callee.child_by_field_name("object")?;
+        loop {
+            if receiver.kind() != "call_expression" {
+                return None;
+            }
+            let receiver_callee = receiver.child_by_field_name("function")?;
+            if !Self::member_property_is_then(receiver_callee, source) {
+                return Some(receiver);
+            }
+            receiver = receiver_callee.child_by_field_name("object")?;
+        }
+    }
+
+    fn first_callback_parameter<'tree>(
+        node: tree_sitter::Node<'tree>,
+    ) -> Option<tree_sitter::Node<'tree>> {
+        let parameter = node.child_by_field_name("parameter").or_else(|| {
+            node.child_by_field_name("parameters").and_then(|parameters| parameters.named_child(0))
+        })?;
+        (parameter.kind() == "identifier").then_some(parameter)
+    }
+
+    fn promise_fulfillment_source(
+        node: tree_sitter::Node,
+        ctx: &TaintScanContext,
+        func_name: &str,
+    ) -> Option<(String, TaintVariableInfo)> {
+        if !ctx.is_embedded_javascript
+            || !matches!(node.kind(), "arrow_function" | "function_expression")
+        {
+            return None;
+        }
+        let parameter = Self::first_callback_parameter(node)?;
+        let arguments = node.parent().filter(|parent| parent.kind() == "arguments")?;
+        let first_argument = arguments.named_child(0)?;
+        if first_argument != node {
+            return None;
+        }
+
+        let call = arguments.parent().filter(|parent| parent.kind() == "call_expression")?;
+        let callee = call.child_by_field_name("function")?;
+        if !Self::member_property_is_then(callee, ctx.source) {
+            return None;
+        }
+        let receiver_chain = callee.child_by_field_name("object")?;
+        if TaintExpressionUtils::expression_has_any_sanitizer(
+            ctx.applicable_rules,
+            &crate::parser::get_node_text(&receiver_chain, ctx.source),
+        ) {
+            return None;
+        }
+        let source_root = Self::promise_source_root(callee, ctx.source)?;
+        let assignment_code = crate::parser::get_node_text(&source_root, ctx.source);
+        let mut source_chain = assignment_code
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .collect::<String>();
+        source_chain.push_str(".then");
+        let source_pattern = ctx.rule_deduplicator.matches_source_pattern(&source_chain)?;
+        Some((
+            crate::parser::get_node_text(&parameter, ctx.source),
+            TaintVariableInfo {
+                source_line: source_root.start_position().row + 1,
+                source_pattern,
+                source_function: func_name.to_string(),
+                assignment_code,
+            },
+        ))
+    }
+
     /// If `node_text` is an assignment whose value matches a taint source pattern (and isn't
     /// sanitized), mark the assigned variable as tainted.
     fn track_assignment_source(
@@ -1021,6 +1104,7 @@ impl ScanningLogic {
     /// record it and, when a dependent variable is already tainted, propagate that taint to the
     /// target variable.
     fn propagate_taint_for_node(
+        node: &tree_sitter::Node,
         node_text: &str,
         func_name: &str,
         ctx: &TaintScanContext,
@@ -1029,7 +1113,12 @@ impl ScanningLogic {
         if TaintExpressionUtils::expression_has_any_sanitizer(ctx.applicable_rules, node_text) {
             return;
         }
-        let Some((target_var, dependent_vars)) = Self::detect_taint_propagation(node_text) else {
+        let propagation = if ctx.is_embedded_javascript {
+            Self::embedded_javascript_propagation(node, ctx.source)
+        } else {
+            Self::detect_taint_propagation(node_text)
+        };
+        let Some((target_var, dependent_vars)) = propagation else {
             return;
         };
         log::debug!(
@@ -1039,9 +1128,182 @@ impl ScanningLogic {
             node_text
         );
         flow_tracker.record_taint_propagation(&target_var, &dependent_vars);
+        if ctx.is_embedded_javascript
+            && flow_tracker.is_variable_tainted(&target_var, func_name).is_some()
+        {
+            return;
+        }
 
-        // Check if any dependent variables are tainted and propagate to target
-        for dep_var in &dependent_vars {
+        Self::inherit_dependency_taint(
+            flow_tracker,
+            &target_var,
+            &dependent_vars,
+            func_name,
+            node_text,
+        );
+    }
+
+    fn embedded_javascript_propagation(
+        node: &tree_sitter::Node,
+        source: &[u8],
+    ) -> Option<(String, Vec<String>)> {
+        let (target, value) = match node.kind() {
+            "variable_declarator" => {
+                (node.child_by_field_name("name")?, node.child_by_field_name("value")?)
+            }
+            _ => (node.child_by_field_name("left")?, node.child_by_field_name("right")?),
+        };
+        let mut target = target;
+        while matches!(target.kind(), "member_expression" | "subscript_expression") {
+            target = target.child_by_field_name("object")?;
+        }
+        if target.kind() != "identifier" {
+            return None;
+        }
+        let target_var = TaintExpressionUtils::normalize_variable(&crate::parser::get_node_text(
+            &target, source,
+        ));
+        let mut dependent_vars = Self::javascript_identifiers(value, source);
+        dependent_vars.retain(|var| var != &target_var);
+        (!target_var.is_empty() && !dependent_vars.is_empty())
+            .then_some((target_var, dependent_vars))
+    }
+
+    /// Names an expression reads, leaving out names bound by nested function parameters.
+    fn javascript_identifiers(node: tree_sitter::Node, source: &[u8]) -> Vec<String> {
+        let mut identifiers = Vec::new();
+        Self::collect_javascript_reads(node, source, &mut Vec::new(), &mut identifiers);
+        identifiers.sort();
+        identifiers.dedup();
+        identifiers
+    }
+
+    fn collect_javascript_reads(
+        node: tree_sitter::Node,
+        source: &[u8],
+        bound: &mut Vec<String>,
+        reads: &mut Vec<String>,
+    ) {
+        match node.kind() {
+            "identifier" | "shorthand_property_identifier" => {
+                let name = crate::parser::get_node_text(&node, source);
+                if !bound.contains(&name) {
+                    reads.push(name);
+                }
+            }
+            "arrow_function" | "function_expression" | "function" => {
+                let outer_len = bound.len();
+                let parameters = node
+                    .child_by_field_name("parameters")
+                    .or_else(|| node.child_by_field_name("parameter"));
+                if let Some(parameters) = parameters {
+                    Self::collect_javascript_bindings(parameters, source, bound);
+                    Self::collect_javascript_parameter_reads(parameters, source, bound, reads);
+                }
+                if let Some(body) = node.child_by_field_name("body") {
+                    Self::collect_javascript_reads(body, source, bound, reads);
+                }
+                bound.truncate(outer_len);
+            }
+            _ => {
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    Self::collect_javascript_reads(child, source, bound, reads);
+                }
+            }
+        }
+    }
+
+    fn collect_javascript_bindings(
+        node: tree_sitter::Node,
+        source: &[u8],
+        bound: &mut Vec<String>,
+    ) {
+        let target = match node.kind() {
+            "identifier" | "shorthand_property_identifier_pattern" => {
+                bound.push(crate::parser::get_node_text(&node, source));
+                return;
+            }
+            "assignment_pattern" | "object_assignment_pattern" => node.child_by_field_name("left"),
+            "pair_pattern" => node.child_by_field_name("value"),
+            _ => {
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    Self::collect_javascript_bindings(child, source, bound);
+                }
+                return;
+            }
+        };
+        if let Some(target) = target {
+            Self::collect_javascript_bindings(target, source, bound);
+        }
+    }
+
+    /// Defaults and computed keys in a parameter list are reads in the parameters' scope.
+    fn collect_javascript_parameter_reads(
+        node: tree_sitter::Node,
+        source: &[u8],
+        bound: &mut Vec<String>,
+        reads: &mut Vec<String>,
+    ) {
+        match node.kind() {
+            "assignment_pattern" | "object_assignment_pattern" => {
+                if let Some(pattern) = node.child_by_field_name("left") {
+                    Self::collect_javascript_parameter_reads(pattern, source, bound, reads);
+                }
+                if let Some(value) = node.child_by_field_name("right") {
+                    Self::collect_javascript_reads(value, source, bound, reads);
+                }
+            }
+            "computed_property_name" => Self::collect_javascript_reads(node, source, bound, reads),
+            _ => {
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    Self::collect_javascript_parameter_reads(child, source, bound, reads);
+                }
+            }
+        }
+    }
+
+    /// `node`'s code with comments, regex bodies and string contents blanked; strings passed
+    /// to a nested call stay when `keep_call_operands` is set.
+    fn javascript_code_text(
+        node: tree_sitter::Node,
+        source: &[u8],
+        keep_call_operands: bool,
+    ) -> String {
+        let start = node.start_byte();
+        let mut code = source[start..node.end_byte()].to_vec();
+        let mut pending = vec![node];
+        while let Some(current) = pending.pop() {
+            let nested_call_operand = current
+                .parent()
+                .and_then(|string| string.parent())
+                .is_some_and(|arguments| arguments.kind() == "arguments" && arguments != node);
+            let masked = match current.kind() {
+                "string_fragment" | "escape_sequence" => {
+                    !(keep_call_operands && nested_call_operand)
+                }
+                "comment" | "regex_pattern" => true,
+                _ => false,
+            };
+            if masked {
+                code[current.start_byte() - start..current.end_byte() - start].fill(b' ');
+            }
+            let mut cursor = current.walk();
+            pending.extend(current.named_children(&mut cursor));
+        }
+        String::from_utf8_lossy(&code).into_owned()
+    }
+
+    fn inherit_dependency_taint(
+        flow_tracker: &mut VariableFlowTracker,
+        target_var: &str,
+        dependent_vars: &[String],
+        func_name: &str,
+        node_text: &str,
+    ) {
+        for dep_var in dependent_vars {
             if let Some(taint_info) = flow_tracker.is_variable_tainted(dep_var, func_name).cloned()
             {
                 log::debug!(
@@ -1050,20 +1312,39 @@ impl ScanningLogic {
                     target_var,
                     taint_info.source_pattern
                 );
-
-                // Mark target variable as tainted (inheriting from the dependent variable)
                 flow_tracker.record_tainted_variable(
-                    target_var.clone(),
+                    target_var.to_string(),
                     TaintVariableInfo {
-                        source_line: taint_info.source_line,
-                        source_pattern: taint_info.source_pattern.clone(),
-                        source_function: taint_info.source_function.clone(),
                         assignment_code: format!("Propagated from {} via: {}", dep_var, node_text),
+                        ..taint_info
                     },
                 );
-                break; // Only need one tainted dependency to taint the target
+                return;
             }
         }
+    }
+
+    fn taint_function_context(node: &tree_sitter::Node, ctx: &TaintScanContext) -> String {
+        if !ctx.is_embedded_javascript {
+            return crate::scanner::utils::AstUtils::get_function_context(node, ctx.source);
+        }
+        let mut scopes = Vec::new();
+        let mut current = Some(*node);
+        while let Some(scope_node) = current {
+            if crate::scanner::utils::AstUtils::is_function_node(&scope_node) {
+                scopes.push(match scope_node.child_by_field_name("name") {
+                    Some(name) => crate::parser::get_node_text(&name, ctx.source),
+                    None => {
+                        let position = scope_node.start_position();
+                        format!("closure@{}:{}", position.row + 1, position.column + 1)
+                    }
+                });
+            }
+            current = scope_node.parent();
+        }
+        scopes.push("global".to_string());
+        scopes.reverse();
+        scopes.join(EMBEDDED_JS_SCOPE_SEPARATOR)
     }
 
     /// Phase 1 per-node step: track function-parameter and assignment taint sources, and
@@ -1073,11 +1354,40 @@ impl ScanningLogic {
         ctx: &TaintScanContext,
         flow_tracker: &mut VariableFlowTracker,
     ) {
-        let node_text = crate::parser::get_node_text(node, ctx.source);
         let line = node.start_position().row + 1;
-        let func_name = crate::scanner::utils::AstUtils::get_function_context(node, ctx.source);
+        let func_name = Self::taint_function_context(node, ctx);
 
         Self::track_function_parameter_sources(node, ctx, line, &func_name, flow_tracker);
+        if let Some((parameter, taint_info)) =
+            Self::promise_fulfillment_source(*node, ctx, &func_name)
+        {
+            flow_tracker.record_tainted_variable(parameter, taint_info);
+        }
+        if ctx.is_embedded_javascript
+            && !matches!(
+                node.kind(),
+                "assignment_expression" | "augmented_assignment_expression" | "variable_declarator"
+            )
+        {
+            return;
+        }
+        if ctx.is_embedded_javascript
+            && node
+                .child_by_field_name("left")
+                .filter(|target| target.kind() == "member_expression")
+                .map(|target| crate::parser::get_node_text(&target, ctx.source))
+                .is_some_and(|target| {
+                    ctx.rule_deduplicator.sink_patterns.iter().any(|sink| {
+                        match sink.strip_prefix('*') {
+                            Some(suffix) => target.ends_with(suffix),
+                            None => target == *sink || target.ends_with(&format!(".{sink}")),
+                        }
+                    })
+                })
+        {
+            return;
+        }
+        let node_text = crate::parser::get_node_text(node, ctx.source);
         if ast_provenance::is_python_source(ctx.filepath) {
             Self::track_python_assignment_source(
                 node,
@@ -1090,7 +1400,7 @@ impl ScanningLogic {
         } else {
             Self::track_assignment_source(&node_text, line, &func_name, ctx, flow_tracker);
         }
-        Self::propagate_taint_for_node(&node_text, &func_name, ctx, flow_tracker);
+        Self::propagate_taint_for_node(node, &node_text, &func_name, ctx, flow_tracker);
     }
 
     /// Python phase-1 assignment tracking: record assignment-borne taint only
@@ -1202,7 +1512,18 @@ impl ScanningLogic {
 
     /// Extract the variables referenced in a sink expression: PHP-specific `$var` extraction
     /// for PHP, the generic extractor otherwise. Deduplicated and sorted.
-    fn extract_sink_variables(node_text: &str, ctx: &TaintScanContext) -> Vec<String> {
+    fn extract_sink_variables(
+        node: &tree_sitter::Node,
+        node_text: &str,
+        ctx: &TaintScanContext,
+    ) -> Vec<String> {
+        if ctx.is_embedded_javascript {
+            return node
+                .child_by_field_name("right")
+                .or_else(|| node.child_by_field_name("arguments"))
+                .map(|value| Self::javascript_identifiers(value, ctx.source))
+                .unwrap_or_default();
+        }
         let mut used_variables = if ctx.language_support.name() == "php" {
             TaintExpressionUtils::extract_php_variables(node_text)
         } else {
@@ -1224,13 +1545,40 @@ impl ScanningLogic {
         used_variables: &[String],
         findings: &mut Vec<crate::models::Finding>,
     ) {
-        if used_variables.is_empty() || !Self::is_actionable_sink_node(node.kind()) {
+        let embedded_value = ctx
+            .is_embedded_javascript
+            .then(|| {
+                node.child_by_field_name("right").or_else(|| node.child_by_field_name("arguments"))
+            })
+            .flatten();
+        if !ctx.is_embedded_javascript
+            && (used_variables.is_empty() || !Self::is_actionable_sink_node(node.kind()))
+        {
             return;
         }
-        let Some(source_pattern) = ctx.rule_deduplicator.matches_source_pattern(site.node_text)
+        let Some(source_text) = embedded_value
+            .map(|value| Self::javascript_code_text(value, ctx.source, false))
+            .or_else(|| (!ctx.is_embedded_javascript).then(|| site.node_text.to_string()))
         else {
             return;
         };
+        let quoted_operand_source = || {
+            let value = embedded_value?;
+            let code = Self::javascript_code_text(value, ctx.source, true);
+            ctx.rule_deduplicator
+                .matches_source_pattern(&code)
+                .filter(|pattern| pattern.contains(['\'', '"']))
+        };
+        let Some(source_pattern) = ctx
+            .rule_deduplicator
+            .matches_source_pattern(&source_text)
+            .or_else(quoted_operand_source)
+        else {
+            return;
+        };
+        if ctx.is_embedded_javascript && source_pattern == site.sink_pattern {
+            return;
+        }
         let Some(rule) =
             ctx.rule_deduplicator.get_rule_for_combination(&source_pattern, site.sink_pattern)
         else {
@@ -1351,12 +1699,16 @@ impl ScanningLogic {
     ) {
         let node_text = crate::parser::get_node_text(node, ctx.source);
         let line = node.start_position().row + 1;
-        let func_name = crate::scanner::utils::AstUtils::get_function_context(node, ctx.source);
 
         // Check if this node matches any sink pattern
         let Some(sink_pattern) = ctx.rule_deduplicator.matches_sink_pattern(&node_text) else {
             return;
         };
+        if ctx.is_embedded_javascript
+            && Self::has_descendant_sink_operation(*node, ctx.source, &sink_pattern)
+        {
+            return;
+        }
         if sink_pattern.contains("innerHTML")
             && crate::scanner::utils::AstUtils::is_textcontent_escape_innerhtml_read(&node_text)
         {
@@ -1373,6 +1725,7 @@ impl ScanningLogic {
             );
             return;
         }
+        let func_name = Self::taint_function_context(node, ctx);
         log::debug!(
             "[SINK_ANALYSIS] Found sink '{}' with pattern '{}' at line {}",
             node_text,
@@ -1380,7 +1733,7 @@ impl ScanningLogic {
             line
         );
         // Extract ALL variables used in this sink (enhanced extraction)
-        let used_variables = Self::extract_sink_variables(&node_text, ctx);
+        let used_variables = Self::extract_sink_variables(node, &node_text, ctx);
         log::debug!("[SINK_ANALYSIS] Extracted variables from sink: {:?}", used_variables);
 
         let site = SinkSite {
@@ -1410,11 +1763,46 @@ impl ScanningLogic {
         );
     }
 
+    fn has_descendant_sink_operation(
+        node: tree_sitter::Node,
+        source: &[u8],
+        sink_pattern: &str,
+    ) -> bool {
+        let mut cursor = node.walk();
+        node.children(&mut cursor).any(|child| {
+            (matches!(
+                child.kind(),
+                "assignment_expression" | "augmented_assignment_expression" | "call_expression"
+            ) && CommonUtils::matches_taint_pattern(
+                sink_pattern,
+                crate::parser::get_node_text_slice(&child, source),
+            )) || Self::has_descendant_sink_operation(child, source, sink_pattern)
+        })
+    }
+
     /// Scan file with taint analysis rules (fixed implementation with proper flow tracking)
     pub fn scan_file_with_taint_rules(
         filepath: &str,
         source: &[u8],
         tree: &tree_sitter::Tree,
+        taint_rules: &[&crate::rules::UnifiedRule],
+        language_support: &dyn crate::language::LanguageSupport,
+    ) -> Vec<crate::models::Finding> {
+        Self::scan_taint_rules(
+            filepath,
+            false,
+            source,
+            std::slice::from_ref(tree),
+            taint_rules,
+            language_support,
+        )
+    }
+
+    pub(crate) fn scan_taint_rules(
+        filepath: &str,
+        is_embedded_javascript: bool,
+        source: &[u8],
+        trees: &[tree_sitter::Tree],
         taint_rules: &[&crate::rules::UnifiedRule],
         language_support: &dyn crate::language::LanguageSupport,
     ) -> Vec<crate::models::Finding> {
@@ -1424,7 +1812,14 @@ impl ScanningLogic {
         let applicable_rules: Vec<&crate::rules::UnifiedRule> = taint_rules
             .iter()
             .filter(|rule| {
-                crate::scanner::utils::rule_applies_to_file(rule.file_types.as_ref(), filepath)
+                let file_types = rule.file_types.clone().map(|file_types| {
+                    if is_embedded_javascript {
+                        crate::models::FileTypes { extensions: None, ..file_types }
+                    } else {
+                        file_types
+                    }
+                });
+                crate::scanner::utils::rule_applies_to_file(file_types.as_ref(), filepath)
             })
             .copied()
             .collect();
@@ -1441,31 +1836,46 @@ impl ScanningLogic {
         let mut flow_tracker = VariableFlowTracker::new();
 
         // Use broader traversal to include assignment statements
-        let mut all_nodes = Vec::new();
-        Self::collect_all_relevant_nodes(tree.root_node(), &mut all_nodes, None);
-
-        let ctx = TaintScanContext {
-            source,
-            filepath,
-            tree,
-            language_support,
-            applicable_rules: &applicable_rules,
-            rule_deduplicator: &rule_deduplicator,
-        };
+        let scans = trees
+            .iter()
+            .map(|tree| {
+                let mut nodes = Vec::new();
+                Self::collect_all_relevant_nodes(
+                    tree.root_node(),
+                    &mut nodes,
+                    None,
+                    is_embedded_javascript,
+                );
+                let ctx = TaintScanContext {
+                    source,
+                    filepath,
+                    is_embedded_javascript,
+                    tree,
+                    language_support,
+                    applicable_rules: &applicable_rules,
+                    rule_deduplicator: &rule_deduplicator,
+                };
+                (ctx, nodes)
+            })
+            .collect::<Vec<_>>();
 
         // Phase 1: Track variable assignments from taint sources
-        for node in all_nodes.iter() {
-            Self::track_taint_sources_for_node(node, &ctx, &mut flow_tracker);
+        for (ctx, nodes) in &scans {
+            for node in nodes {
+                Self::track_taint_sources_for_node(node, ctx, &mut flow_tracker);
+            }
         }
 
         // Phase 2: Find sinks that use tainted variables
-        for node in all_nodes.iter() {
-            Self::collect_taint_sink_findings_for_node(
-                node,
-                &ctx,
-                &mut flow_tracker,
-                &mut findings,
-            );
+        for (ctx, nodes) in &scans {
+            for node in nodes {
+                Self::collect_taint_sink_findings_for_node(
+                    node,
+                    ctx,
+                    &mut flow_tracker,
+                    &mut findings,
+                );
+            }
         }
         findings
     }
@@ -1758,10 +2168,13 @@ impl ScanningLogic {
             && !node_text.contains("__all__")
     }
 
-    /// Whether `node` should be collected by [`Self::collect_all_relevant_nodes`], based on its
-    /// kind and (when source filtering is enabled) whether its text looks like real code.
-    fn should_collect_node(node: tree_sitter::Node, source: Option<&[u8]>) -> bool {
+    fn should_collect_node(
+        node: tree_sitter::Node,
+        source: Option<&[u8]>,
+        is_embedded_javascript: bool,
+    ) -> bool {
         match node.kind() {
+            "call_expression" | "augmented_assignment_expression" if is_embedded_javascript => true,
             // Always-relevant node kinds: collect unconditionally, or filtered by source text
             // when source filtering is enabled.
             "assignment"
@@ -1812,8 +2225,9 @@ impl ScanningLogic {
         node: tree_sitter::Node<'a>,
         nodes: &mut Vec<tree_sitter::Node<'a>>,
         source: Option<&[u8]>,
+        is_embedded_javascript: bool,
     ) {
-        if Self::should_collect_node(node, source) {
+        if Self::should_collect_node(node, source, is_embedded_javascript) {
             nodes.push(node);
         }
 
@@ -1821,7 +2235,12 @@ impl ScanningLogic {
         let mut cursor = node.walk();
         if cursor.goto_first_child() {
             loop {
-                Self::collect_all_relevant_nodes(cursor.node(), nodes, source);
+                Self::collect_all_relevant_nodes(
+                    cursor.node(),
+                    nodes,
+                    source,
+                    is_embedded_javascript,
+                );
                 if !cursor.goto_next_sibling() {
                     break;
                 }
@@ -1945,24 +2364,13 @@ impl ScanningLogic {
             return;
         };
         flow_tracker.record_taint_propagation(&target_var, &dependent_vars);
-
-        // Check if any dependent variables are tainted and propagate to target
-        for dep_var in &dependent_vars {
-            if let Some(taint_info) = flow_tracker.is_variable_tainted(dep_var, func_name).cloned()
-            {
-                // Mark target variable as tainted (inheriting from the dependent variable)
-                flow_tracker.record_tainted_variable(
-                    target_var.to_string(),
-                    TaintVariableInfo {
-                        source_line: taint_info.source_line,
-                        source_pattern: taint_info.source_pattern.clone(),
-                        source_function: taint_info.source_function.clone(),
-                        assignment_code: format!("Propagated from {} via: {}", dep_var, node_text),
-                    },
-                );
-                break; // Only need one tainted dependency to taint the target
-            }
-        }
+        ScanningLogic::inherit_dependency_taint(
+            flow_tracker,
+            &target_var,
+            &dependent_vars,
+            func_name,
+            node_text,
+        );
     }
 
     /// Phase 1 per-node step: build enhanced-search taint context (assignment sources and
@@ -2095,7 +2503,7 @@ impl ScanningLogic {
 
         // Use broader traversal to include assignment statements (like taint mode)
         let mut all_nodes = Vec::new();
-        Self::collect_all_relevant_nodes(tree.root_node(), &mut all_nodes, None);
+        Self::collect_all_relevant_nodes(tree.root_node(), &mut all_nodes, None, false);
 
         // Phase 1: Build taint context by tracking variable assignments from taint sources (only if taint rules exist)
         let has_taint_rules = !taint_rules.is_empty();
