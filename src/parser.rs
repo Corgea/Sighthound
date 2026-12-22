@@ -31,6 +31,13 @@ impl LanguageParser {
         self.parser.parse(source, None).context("Failed to parse file")
     }
 
+    pub fn parse_range(&mut self, source: &[u8], range: tree_sitter::Range) -> Result<Tree> {
+        self.parser.set_included_ranges(&[range]).context("Failed to set included range")?;
+        let tree = self.parser.parse(source, None).context("Failed to parse included range");
+        self.parser.set_included_ranges(&[]).context("Failed to reset included ranges")?;
+        tree
+    }
+
     pub fn file_extension(&self) -> &str {
         self.language_support.file_extension()
     }

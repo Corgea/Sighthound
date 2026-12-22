@@ -1,0 +1,96 @@
+<!doctype html>
+<html>
+<body>
+<script>
+    document.write("<p>Static content</p>");
+    const staticTarget = document.getElementById("static");
+    staticTarget.innerHTML = "<strong>Static content</strong>";
+</script>
+
+<script>
+    const dirty = location.hash;
+    const clean = DOMPurify.sanitize(dirty);
+    document.getElementById("sanitized").innerHTML = clean;
+</script>
+
+<script>
+    const textOnly = location.search;
+    document.getElementById("text").textContent = textOnly;
+</script>
+
+<script>
+    const written = document.getElementById("written");
+    written.innerHTML = DOMPurify.sanitize(location.hash);
+    document.write(written.title);
+    document.write(labels.get("location.hash"));
+    const entry = location.hash;
+    document.write(items.map(entry => "fixed").join(""));
+    document.write(items.map(({ entry }) => entry).join(""));
+    document.write(/* location.hash */ "fixed");
+    document.write(/location.hash/.source);
+    document.write("document.querySelector('input').value");
+    document.write(((entry, copy = entry) => copy)("fixed"));
+</script>
+
+<script>
+    const unusedSource = location.hash;
+    const fixedValue = "trusted";
+    document.getElementById("unrelated").innerHTML = fixedValue;
+</script>
+
+<script></script>
+<script src="external.js">document.write(`<p>${location.hash}</p>`);</script>
+<script type="application/ld+json">{"html":"document.write(`bad`)"}</script>
+<script type="application/json">document.write(`<p>${location.hash}</p>`);</script>
+<script type="text/template">document.write(`<p>${location.hash}</p>`);</script>
+<script type="text/x-handlebars-template">document.write(`<p>${location.hash}</p>`);</script>
+
+<script TYPE="Text/JavaScript; charset=utf-8">
+    document.write(`<p>${location.hash}</p>`);
+</script>
+
+<script>
+    Promise.resolve("trusted").then(resolvedValue => {
+        document.getElementById("promise").innerHTML = resolvedValue;
+    });
+</script>
+<script>
+    unrelatedClient.load().then(networkResponse => {
+        document.getElementById("unrelated-promise").innerHTML = networkResponse;
+    });
+</script>
+<script>
+    fetch("/api").then(
+        response => response.text(),
+        error => {
+            document.getElementById("rejection").innerHTML = error;
+        },
+    );
+</script>
+<script>
+    fetch("/api").then(sanitizedResult => {
+        const sanitized = DOMPurify.sanitize(sanitizedResult);
+        document.getElementById("remote-sanitized").innerHTML = sanitized;
+    });
+</script>
+<script>
+    Promise.resolve(DOMPurify.sanitize(location.hash)).then(cleanValue => {
+        document.getElementById("promise-presanitized").innerHTML = cleanValue;
+    });
+</script>
+<script>
+    fetch("/api/snippet")
+        .then(response => response.text())
+        .then(html => DOMPurify.sanitize(html))
+        .then(clean => { document.getElementById("chain-sanitized").innerHTML = clean; });
+</script>
+<script>
+    const fieldName = location.hash;
+    const fieldLabel = user.fieldName;
+    const fieldHint = "Enter fieldName here";
+    document.getElementById("property").innerHTML = fieldLabel + fieldHint;
+    document.getElementById("member").innerHTML = profile.fieldName;
+    document.getElementById("literal").innerHTML = "A fieldName example";
+</script>
+</body>
+</html>
